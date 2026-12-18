@@ -1,0 +1,8 @@
+*.sh text eol=lf
+*.out -text
+*.a -text
+*.o -text
+*.dll -text
+*.so -text
+*.so.* -text
+*.dylib -text

@@ -1,0 +1,11 @@
+/build/
+/dist/
+/publish/
+/_scratch/
+/.zan-packages/
+__pycache__/
+*.py[cod]
+*.exe
+*.obj
+*.pdb
+.env
