@@ -1,0 +1,12 @@
+{
+  "platform_sdk_hardening": {
+    "arc": true,
+    "out": "tests/conformance/platform_sdk_hardening.out",
+    "src": "tests/conformance/platform_sdk_hardening.zan"
+  },
+  "sdk_steam": {
+    "arc": true,
+    "out": "tests/conformance/sdk_steam.out",
+    "src": "tests/conformance/sdk_steam.zan"
+  }
+}
