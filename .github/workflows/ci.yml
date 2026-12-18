@@ -1,0 +1,62 @@
+name: Package CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  governance-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify manifest, capabilities, and repository hygiene
+        run: |
+          python3 - << 'PY'
+          import os, re, sys
+
+          errors = []
+          if not os.path.isfile("zan.pkg"):
+              errors.append("missing zan.pkg")
+          else:
+              pkg = open("zan.pkg", encoding="utf-8").read()
+              for field in ("name", "version", "license", "description", "capabilities"):
+                  if not re.search(rf"^\s*{field}\s*=", pkg, re.M):
+                      errors.append(f"zan.pkg missing required field: {field}")
+              in_deps = False
+              for ln in pkg.splitlines():
+                  s = ln.strip()
+                  if s.startswith("["):
+                      in_deps = s in ("[dependencies]", "[dev-dependencies]")
+                      continue
+                  if in_deps and s and not s.startswith("#"):
+                      if "path" in s and re.search(r"\bpath\s*=", s):
+                          errors.append(f"local path dependency not allowed: {s}")
+                      if "source" not in s:
+                          errors.append(f"dependency missing explicit source: {s}")
+
+          for req in ("LICENSE", "README.md"):
+              if not os.path.isfile(req):
+                  errors.append(f"missing {req}")
+
+          if os.path.isfile("README.md"):
+              rtxt = open("README.md", encoding="utf-8", errors="ignore").read()
+              for link in re.findall(r"\[[^\]]*\]\(([^)]+)\)", rtxt):
+                  l = link.split("#")[0].strip()
+                  if not l or l.startswith(("http://", "https://", "mailto:", "github:")):
+                      continue
+                  if not os.path.exists(os.path.normpath(l)):
+                      errors.append(f"broken README relative link: {link}")
+
+          if not os.path.isdir("tests") or not any(
+              fn.endswith(".zan") for _, _, fns in os.walk("tests") for fn in fns
+          ):
+              errors.append("missing .zan test files in tests/")
+
+          if errors:
+              for e in errors:
+                  print("ERROR:", e)
+              sys.exit(1)
+          print("Package governance gate passed.")
+          PY
