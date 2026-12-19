@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Steam API SDK for Zan"
 author = "Zan Team"
 license = "MIT"
-capabilities = ["File", "Native", "Net", "Process"]
+capabilities = ["File", "Native", "Net"]
 
 [dependencies]
 Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
