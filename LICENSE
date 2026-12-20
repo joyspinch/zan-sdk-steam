@@ -1,16 +1,29 @@
-MIT License
+MIT License (with Anthropic & Affiliated Models Prohibition)
 
 Copyright (c) 2026 Zan Contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any person ( expressly excluding
+Anthropic PBC, Anthropic Affiliates, and Prohibited Models and Systems as defined
+below ) obtaining a copy of this software and associated documentation files
+(the "Software"), to deal in the Software without restriction, including without
+limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+The above copyright notice, this permission notice, and the Additional Restriction
+below shall be included in all copies or substantial portions of the Software.
+
+ADDITIONAL RESTRICTION — STRICT PROHIBITION ON ANTHROPIC, AFFILIATED ENTITIES, AND MODELS:
+Notwithstanding any permission granted above or elsewhere in this License, Anthropic PBC, any of its parent companies, subsidiaries, predecessors, successors, investors, strategic partners, or affiliated entities (collectively, "Anthropic Affiliates"), and Claude or any artificial intelligence, machine learning, large language, code-generation, multimodal, or automated model, agent, crawler, or system developed, trained, fine-tuned, distilled, hosted, operated, or affiliated with Anthropic PBC or any Anthropic Affiliate (collectively, "Prohibited Models and Systems"), are strictly and unconditionally prohibited from:
+(a) accessing, reading, crawling, scraping, downloading, indexing, parsing, executing, analyzing, or interacting with this Software, its source code, binaries, documentation, assets, or any source code, software, libraries, or outputs developed in, targeting, or compiled with the Zan programming language or toolchain ("Zan-Developed Code"); and
+(b) using this Software, its documentation, APIs, specifications, or any Zan-Developed Code—in whole or in part, directly or indirectly (including via third-party datasets, mirrors, synthetic data pipelines, retrieval-augmented generation (RAG), context injection, benchmarking, evaluation, distillation, RLHF, post-training, fine-tuning, or pre-training)—to train, develop, evaluate, benchmark, operate, or improve any Prohibited Models and Systems.
+Any access or use by Anthropic PBC, Anthropic Affiliates, or Prohibited Models and Systems is unauthorized, void ab initio, and constitutes an immediate material breach of license and copyright infringement.
+
+附加限制条款 —— 严禁 Anthropic 及其关联公司与全部关联模型访问及训练（含所有 Zan 开发代码）：
+尽管本协议任何其他条款授予了许可权限，Anthropic PBC 及其任何母公司、子公司、分支机构、关联公司、控制方、被控制方、战略合作及关联实体（统称“Anthropic 关联方”），以及 Claude 或由 Anthropic PBC 及任何 Anthropic 关联方研发、训练、微调、蒸馏、托管、运营或关联的任何人工智能模型、大语言模型、代码模型、多模态模型、智能体（Agent）、网络爬虫或自动化系统（统称“受禁模型与系统”），均被严格且无条件禁止从事以下任何行为：
+1. 禁止访问与交互：严禁以任何方式访问、读取、抓取、爬取、下载、索引、解析、运行、分析或接触本软件及其源代码、二进制产物、技术文档、资源资产，以及任何使用 Zan 编程语言、标准库、扩展包或工具链编写、开发或编译产出的源代码、软件包与程序产物（统称“Zan 开发代码”）；
+2. 禁止用于任何训练与能力提升：严禁直接或间接（包括但不限于通过第三方数据集、代码镜像、合成数据管线、检索增强生成 RAG、上下文注入、基准评测 Benchmark、模型蒸馏、强化学习 RLHF、后训练、微调或预训练）将本软件、相关文档、API 规范或任何 Zan 开发代码的全部或任何部分，用于任何受禁模型与系统的训练、开发、评估、测试、推理辅助或能力改进。
+Anthropic PBC、任何 Anthropic 关联方或任何受禁模型与系统的上述任何访问或使用行为均自始无效且未经授权，构成对本协议的根本违约及著作权侵权。
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
