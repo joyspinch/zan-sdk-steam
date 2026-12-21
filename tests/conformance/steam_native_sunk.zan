@@ -1,0 +1,33 @@
+using System;
+using Zan.Sdk.Steam;
+
+class Program {
+    static void Check(bool ok, string msg) {
+        if (!ok) { throw new Exception("FAIL: " + msg); }
+    }
+
+    static void Main() {
+        Program.Check(SteamLanguage.ToLocale("schinese") == "zh-CN", "schinese locale");
+        Program.Check(SteamLanguage.ToLocale("tchinese") == "zh-TW", "tchinese locale");
+        Program.Check(SteamLanguage.ToLocale("japanese") == "ja", "japanese locale");
+        Program.Check(SteamLanguage.ToLocale("latam") == "es-419", "latam locale");
+        Program.Check(SteamLanguage.ToLocale("unknown") == "", "unknown locale");
+
+        // Graceful no-op degradation when steam_api dylib is absent
+        using (SteamNative st = new SteamNative()) {
+            Program.Check(!st.Initialize("__nonexistent_steam_api__"), "graceful missing dylib");
+            Program.Check(!st.UnlockAchievement("ACH_FIRST_WIN"), "safe UnlockAchievement");
+            bool ach = true;
+            Program.Check(!st.GetAchievement("ACH_FIRST_WIN", out ach) && !ach, "safe GetAchievement");
+            int kills = 99;
+            Program.Check(!st.GetStatInt("kills", out kills) && kills == 0, "safe GetStatInt");
+            Program.Check(!st.SetStatInt("kills", 10), "safe SetStatInt");
+            Program.Check(!st.IsCloudEnabled(), "safe IsCloudEnabled");
+            Program.Check(!st.CloudWriteText("save.json", "{\"lv\":1}"), "safe CloudWriteText");
+            Program.Check(st.CloudReadText("save.json", "fallback") == "fallback", "safe CloudReadText");
+            Program.Check(!st.IsSteamRunningOnSteamDeck(), "safe IsSteamRunningOnSteamDeck");
+            Program.Check(st.GetCurrentLocale("zh-CN") == "zh-CN", "safe GetCurrentLocale");
+        }
+        Console.WriteLine("steam_native_sunk PASS");
+    }
+}

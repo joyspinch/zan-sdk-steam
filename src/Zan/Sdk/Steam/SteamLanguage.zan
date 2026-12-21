@@ -1,0 +1,41 @@
+using System;
+
+namespace Zan.Sdk.Steam;
+
+// Steamworks API 语言码 → BCP-47 区域码映射（下沉自 game/common/steam，覆盖全部 29 种 Steam 官方支持语言）。
+public class SteamLanguage {
+    public static string ToLocale(string apiLang) {
+        if (apiLang == null || apiLang.Length == 0) { return ""; }
+        if (apiLang == "schinese") { return "zh-CN"; }
+        if (apiLang == "tchinese") { return "zh-TW"; }
+        if (apiLang == "english") { return "en"; }
+        if (apiLang == "japanese") { return "ja"; }
+        if (apiLang == "koreana") { return "ko"; }
+        if (apiLang == "french") { return "fr"; }
+        if (apiLang == "german") { return "de"; }
+        if (apiLang == "spanish") { return "es"; }
+        if (apiLang == "latam") { return "es-419"; }
+        if (apiLang == "italian") { return "it"; }
+        if (apiLang == "portuguese") { return "pt"; }
+        if (apiLang == "brazilian") { return "pt-BR"; }
+        if (apiLang == "russian") { return "ru"; }
+        if (apiLang == "ukrainian") { return "uk"; }
+        if (apiLang == "polish") { return "pl"; }
+        if (apiLang == "turkish") { return "tr"; }
+        if (apiLang == "thai") { return "th"; }
+        if (apiLang == "vietnamese") { return "vi"; }
+        if (apiLang == "indonesian") { return "id"; }
+        if (apiLang == "dutch") { return "nl"; }
+        if (apiLang == "swedish") { return "sv"; }
+        if (apiLang == "danish") { return "da"; }
+        if (apiLang == "norwegian") { return "no"; }
+        if (apiLang == "finnish") { return "fi"; }
+        if (apiLang == "czech") { return "cs"; }
+        if (apiLang == "hungarian") { return "hu"; }
+        if (apiLang == "romanian") { return "ro"; }
+        if (apiLang == "greek") { return "el"; }
+        if (apiLang == "bulgarian") { return "bg"; }
+        if (apiLang == "arabic") { return "ar"; }
+        return "";
+    }
+}

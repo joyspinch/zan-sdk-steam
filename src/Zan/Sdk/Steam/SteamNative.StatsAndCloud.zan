@@ -1,0 +1,236 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Sdk.Steam;
+
+// SteamNative.StatsAndCloud.zan - 成就、统计、Steam Cloud 云存档、Steam Deck 与多语言原生门面（下沉自 game/common/steam）。
+public partial class SteamNative {
+    // --- ISteamUserStats (成就与统计) ---
+
+    public bool UnlockAchievement(string achievementId, bool autoStore = true) {
+        if (achievementId == null || achievementId.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnSetAchievement == 0) { return false; }
+            SteamSelfStrFn setFn = (SteamSelfStrFn)this.fnSetAchievement;
+            if (!setFn(iface, achievementId)) { return false; }
+            if (autoStore && this.fnStoreStats != 0) {
+                SteamSelfBoolFn store = (SteamSelfBoolFn)this.fnStoreStats;
+                store(iface);
+            }
+            return true;
+        }
+    }
+
+    public bool GetAchievement(string achievementId, out bool achieved) {
+        achieved = false;
+        if (achievementId == null || achievementId.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnGetAchievement == 0 || this.scratchBuf == 0) { return false; }
+            Marshal.WriteByte(this.scratchBuf, 0);
+            SteamSelfStrPtrFn getFn = (SteamSelfStrPtrFn)this.fnGetAchievement;
+            if (!getFn(iface, achievementId, this.scratchBuf)) { return false; }
+            achieved = (Marshal.ReadByte(this.scratchBuf) & 255) != 0;
+            return true;
+        }
+    }
+
+    public bool ClearAchievement(string achievementId) {
+        if (achievementId == null || achievementId.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnClearAchievement == 0) { return false; }
+            SteamSelfStrFn clr = (SteamSelfStrFn)this.fnClearAchievement;
+            return clr(iface, achievementId);
+        }
+    }
+
+    public bool IndicateAchievementProgress(string achievementId, uint currentProgress, uint maxProgress) {
+        if (achievementId == null || achievementId.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnIndicateProgress == 0) { return false; }
+            SteamSelfStrUUFn ind = (SteamSelfStrUUFn)this.fnIndicateProgress;
+            return ind(iface, achievementId, currentProgress, maxProgress);
+        }
+    }
+
+    public bool GetStatInt(string name, out int value) {
+        value = 0;
+        if (name == null || name.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnGetStatInt == 0 || this.scratchBuf == 0) { return false; }
+            Marshal.WriteInt32(this.scratchBuf, 0);
+            SteamSelfStrPtrFn fn = (SteamSelfStrPtrFn)this.fnGetStatInt;
+            if (!fn(iface, name, this.scratchBuf)) { return false; }
+            value = Marshal.ReadInt32(this.scratchBuf);
+            return true;
+        }
+    }
+
+    public bool SetStatInt(string name, int value) {
+        if (name == null || name.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnSetStatInt == 0) { return false; }
+            SteamSelfStrIntFn fn = (SteamSelfStrIntFn)this.fnSetStatInt;
+            return fn(iface, name, value);
+        }
+    }
+
+    public bool GetStatFloat(string name, out float value) {
+        value = 0.0f;
+        if (name == null || name.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnGetStatFloat == 0 || this.scratchBuf == 0) { return false; }
+            Marshal.WriteInt32(this.scratchBuf, 0);
+            SteamSelfStrPtrFn fn = (SteamSelfStrPtrFn)this.fnGetStatFloat;
+            if (!fn(iface, name, this.scratchBuf)) { return false; }
+            value = NativeMemory.AsF32(Marshal.ReadInt32(this.scratchBuf));
+            return true;
+        }
+    }
+
+    public bool SetStatFloat(string name, float value) {
+        if (name == null || name.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnSetStatFloat == 0) { return false; }
+            SteamSelfStrFloatFn fn = (SteamSelfStrFloatFn)this.fnSetStatFloat;
+            return fn(iface, name, value);
+        }
+    }
+
+    public bool StoreStats() {
+        lock (this) {
+            nint iface = this.UserStatsInterface();
+            if (iface == 0 || this.fnStoreStats == 0) { return false; }
+            SteamSelfBoolFn fn = (SteamSelfBoolFn)this.fnStoreStats;
+            return fn(iface);
+        }
+    }
+
+    // --- ISteamRemoteStorage (Steam Cloud 云存档) ---
+
+    public bool IsCloudEnabled() {
+        lock (this) {
+            nint iface = this.RemoteStorageInterface();
+            if (iface == 0 || this.fnCloudAccount == 0 || this.fnCloudApp == 0) { return false; }
+            SteamSelfBoolFn acc = (SteamSelfBoolFn)this.fnCloudAccount;
+            SteamSelfBoolFn app = (SteamSelfBoolFn)this.fnCloudApp;
+            return acc(iface) && app(iface);
+        }
+    }
+
+    public bool CloudExists(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.RemoteStorageInterface();
+            if (iface == 0 || this.fnFileExists == 0) { return false; }
+            SteamSelfStrFn fn = (SteamSelfStrFn)this.fnFileExists;
+            return fn(iface, fileName);
+        }
+    }
+
+    public bool CloudWrite(string fileName, byte[] data) {
+        if (fileName == null || fileName.Length == 0 || data == null) { return false; }
+        lock (this) {
+            nint iface = this.RemoteStorageInterface();
+            if (iface == 0 || this.fnFileWrite == 0) { return false; }
+            int n = data.Length;
+            nint buf = NativeMemory.Alloc(n > 0 ? n : 1);
+            if (buf == 0) { return false; }
+            try {
+                if (n > 0) { Marshal.Copy(data, 0, buf, n); }
+                SteamCloudWriteFn fn = (SteamCloudWriteFn)this.fnFileWrite;
+                return fn(iface, fileName, buf, n);
+            } finally {
+                NativeMemory.Free(buf);
+            }
+        }
+    }
+
+    public bool CloudWriteText(string fileName, string text) {
+        return this.CloudWrite(fileName, Encoding.UTF8.GetBytes(text != null ? text : ""));
+    }
+
+    public byte[]? CloudRead(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return null; }
+        lock (this) {
+            nint iface = this.RemoteStorageInterface();
+            if (iface == 0 || this.fnFileRead == 0 || this.fnFileSize == 0 || this.fnFileExists == 0) { return null; }
+            SteamSelfStrFn exFn = (SteamSelfStrFn)this.fnFileExists;
+            if (!exFn(iface, fileName)) { return null; }
+            SteamCloudSizeFn szFn = (SteamCloudSizeFn)this.fnFileSize;
+            int n = szFn(iface, fileName);
+            if (n < 0) { return null; }
+            byte[] res = new byte[n];
+            if (n == 0) { return res; }
+            nint buf = NativeMemory.Alloc(n);
+            if (buf == 0) { return null; }
+            try {
+                SteamCloudReadFn rdFn = (SteamCloudReadFn)this.fnFileRead;
+                int got = rdFn(iface, fileName, buf, n);
+                if (got != n) { return null; }
+                Marshal.Copy(buf, res, 0, n);
+                return res;
+            } finally {
+                NativeMemory.Free(buf);
+            }
+        }
+    }
+
+    public string CloudReadText(string fileName, string fallback = "") {
+        byte[]? raw = this.CloudRead(fileName);
+        if (raw == null) { return fallback; }
+        return Encoding.UTF8.GetString(raw);
+    }
+
+    public bool CloudDelete(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return false; }
+        lock (this) {
+            nint iface = this.RemoteStorageInterface();
+            if (iface == 0 || this.fnFileDelete == 0) { return false; }
+            SteamSelfStrFn fn = (SteamSelfStrFn)this.fnFileDelete;
+            return fn(iface, fileName);
+        }
+    }
+
+    // --- ISteamUtils / ISteamApps (Deck / Overlay / 语言) ---
+
+    public bool IsSteamRunningOnSteamDeck() {
+        lock (this) {
+            nint iface = this.UtilsInterface();
+            if (iface == 0 || this.fnIsOnDeck == 0) { return false; }
+            SteamSelfBoolFn fn = (SteamSelfBoolFn)this.fnIsOnDeck;
+            return fn(iface);
+        }
+    }
+
+    public bool IsOverlayEnabled() {
+        lock (this) {
+            nint iface = this.UtilsInterface();
+            if (iface == 0 || this.fnIsOverlayEnabled == 0) { return false; }
+            SteamSelfBoolFn fn = (SteamSelfBoolFn)this.fnIsOverlayEnabled;
+            return fn(iface);
+        }
+    }
+
+    public string GetCurrentGameLanguage() {
+        lock (this) {
+            nint iface = this.AppsInterface();
+            if (iface == 0 || this.fnGetGameLanguage == 0) { return ""; }
+            SteamSelfPtrFn fn = (SteamSelfPtrFn)this.fnGetGameLanguage;
+            return SteamNative.ReadCString(fn(iface), 64);
+        }
+    }
+
+    public string GetCurrentLocale(string fallback = "en") {
+        string loc = SteamLanguage.ToLocale(this.GetCurrentGameLanguage());
+        return loc.Length > 0 ? loc : fallback;
+    }
+}
