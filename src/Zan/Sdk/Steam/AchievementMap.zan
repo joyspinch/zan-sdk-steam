@@ -4,7 +4,7 @@ using System.Text;
 
 namespace Zan.Sdk.Steam;
 
-// 100% 纯 Zan 游戏内成就 ID → Steam API 名映射与幂等同步表（下沉并升维自 game/common/steam）：
+// 100% 纯 Zan 游戏内成就 ID → Steam API 名映射与幂等同步表：
 // 同时支持纯 Zan 本地自治模式与 Steam 客户端在线同步。
 public class AchievementMap {
     private Dictionary<string, string> map;

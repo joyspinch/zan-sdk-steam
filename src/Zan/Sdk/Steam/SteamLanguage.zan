@@ -2,7 +2,7 @@ using System;
 
 namespace Zan.Sdk.Steam;
 
-// Steamworks API 语言码 → BCP-47 区域码映射（下沉自 game/common/steam，覆盖全部 29 种 Steam 官方支持语言）。
+// Steamworks API 语言码 → BCP-47 区域码映射（覆盖全部 29 种 Steam 官方支持语言）。
 public class SteamLanguage {
     public static string ToLocale(string apiLang) {
         if (apiLang == null || apiLang.Length == 0) { return ""; }
