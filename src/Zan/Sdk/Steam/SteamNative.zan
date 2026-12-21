@@ -3,12 +3,10 @@ using System.Runtime.InteropServices;
 
 namespace Zan.Sdk.Steam;
 
-// Steamworks 原生 SDK 动态加载封装：
-// - 通过 Interop.Load 动态加载平台对应库，未部署 steam_api64 时安全返回 false 而不影响编译/启动；
-// - 同时兼容 SDK >= 1.58 (SteamAPI_InitFlat) 与旧版 (SteamAPI_Init)；
-// - 覆盖商业独立游戏完整原生能力：ISteamMatchmaking（好友大厅）、ISteamNetworkingSockets（SDR 中继 P2P）、
-//   ISteamUserStats（成就与统计）、ISteamRemoteStorage（Steam Cloud 云存档）、ISteamUtils/ISteamApps（Deck/Overlay/多语言）。
-public partial class SteamNative : IDisposable {
+// Steamworks 联机大厅（ISteamMatchmaking）与 SDR 中继 P2P（ISteamNetworkingSockets）原生传输会话：
+// - 成就、统计、云存档、Overlay 与多语言已统一归口至纯 Zan 自治引擎 `Steam`（单源真源，零双份绑定）；
+// - 当 `Steam.Init` 已连接本机 Steam IPC 时自动复用同一动态库句柄与会话，亦可独立按路径附着测试桩。
+public class SteamNative : IDisposable {
     public const int LOBBY_PRIVATE = 0;
     public const int LOBBY_FRIENDS_ONLY = 1;
     public const int LOBBY_PUBLIC = 2;
@@ -20,9 +18,10 @@ public partial class SteamNative : IDisposable {
     public const int SEND_RELIABLE = 8;
 
     private nint libHandle;
+    private bool ownsHandle;
     private bool initialized;
+    private bool ownsSession;
     private string lastError;
-    private nint scratchBuf;
 
     private nint fnInit;
     private nint fnInitFlat;
@@ -31,10 +30,6 @@ public partial class SteamNative : IDisposable {
     private nint fnRunCallbacks;
     private nint fnMatchmaking;
     private nint fnNetworkingSockets;
-    private nint fnUserStats;
-    private nint fnRemoteStorage;
-    private nint fnUtils;
-    private nint fnApps;
 
     private nint fnCreateLobby;
     private nint fnJoinLobby;
@@ -45,7 +40,6 @@ public partial class SteamNative : IDisposable {
     private nint fnSetLobbyData;
     private nint fnGetLobbyData;
 
-    private nint fnInitRelay;
     private nint fnListenP2P;
     private nint fnConnectP2P;
     private nint fnAcceptConn;
@@ -53,33 +47,12 @@ public partial class SteamNative : IDisposable {
     private nint fnSendMsg;
     private nint fnRecvMsgs;
 
-    // ISteamUserStats / ISteamRemoteStorage / ISteamUtils / ISteamApps
-    private nint fnRequestCurrentStats;
-    private nint fnSetAchievement;
-    private nint fnGetAchievement;
-    private nint fnClearAchievement;
-    private nint fnIndicateProgress;
-    private nint fnGetStatInt;
-    private nint fnGetStatFloat;
-    private nint fnSetStatInt;
-    private nint fnSetStatFloat;
-    private nint fnStoreStats;
-    private nint fnCloudAccount;
-    private nint fnCloudApp;
-    private nint fnFileWrite;
-    private nint fnFileRead;
-    private nint fnFileExists;
-    private nint fnFileSize;
-    private nint fnFileDelete;
-    private nint fnIsOverlayEnabled;
-    private nint fnIsOnDeck;
-    private nint fnGetGameLanguage;
-
     public SteamNative() {
         this.libHandle = 0;
+        this.ownsHandle = false;
         this.initialized = false;
+        this.ownsSession = false;
         this.lastError = "";
-        this.scratchBuf = 0;
     }
 
     public bool IsLoaded { get { lock (this) { return this.libHandle != 0; } } }
@@ -87,141 +60,80 @@ public partial class SteamNative : IDisposable {
     public string LastError { get { lock (this) { return this.lastError; } } }
 
     public static string DefaultLibraryName() {
-        #if WINDOWS
-        return "steam_api64.dll";
-        #elif MACOS
-        return "libsteam_api.dylib";
-        #else
-        return "libsteam_api.so";
-        #endif
+        return Steam.DefaultLibraryName();
     }
 
-    private static nint FirstSymbol(nint h, string a, string b, string c = "") {
-        nint p = Interop.Symbol(h, a);
-        if (p != 0) { return p; }
-        if (b != null && b.Length > 0) { p = Interop.Symbol(h, b); if (p != 0) { return p; } }
-        if (c != null && c.Length > 0) { p = Interop.Symbol(h, c); if (p != 0) { return p; } }
-        return 0;
+    private void BindTransportSymbols(nint h) {
+        this.fnInit = Interop.Symbol(h, "SteamAPI_Init");
+        this.fnInitFlat = Interop.Symbol(h, "SteamAPI_InitFlat");
+        this.fnRestartApp = Interop.Symbol(h, "SteamAPI_RestartAppIfNecessary");
+        this.fnShutdown = Interop.Symbol(h, "SteamAPI_Shutdown");
+        this.fnRunCallbacks = Interop.Symbol(h, "SteamAPI_RunCallbacks");
+
+        this.fnMatchmaking = Steam.FirstSymbol(h, "SteamAPI_SteamMatchmaking_v009", "SteamMatchmaking");
+        this.fnNetworkingSockets = Steam.FirstSymbol(h, "SteamAPI_SteamNetworkingSockets_SteamAPI_v012", "SteamAPI_SteamNetworkingSockets_v009");
+
+        this.fnCreateLobby = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_CreateLobby");
+        this.fnJoinLobby = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_JoinLobby");
+        this.fnLeaveLobby = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_LeaveLobby");
+        this.fnGetNumLobbyMembers = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers");
+        this.fnGetLobbyMemberByIndex = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex");
+        this.fnGetLobbyOwner = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetLobbyOwner");
+        this.fnSetLobbyData = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_SetLobbyData");
+        this.fnGetLobbyData = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetLobbyData");
+
+        this.fnListenP2P = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P");
+        this.fnConnectP2P = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_ConnectP2P");
+        this.fnAcceptConn = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_AcceptConnection");
+        this.fnCloseConn = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_CloseConnection");
+        this.fnSendMsg = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_SendMessageToConnection");
+        this.fnRecvMsgs = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnConnection");
     }
 
     public bool Load(string libraryPath = "") {
         lock (this) {
             if (this.libHandle != 0) { return true; }
-            string path = (libraryPath != null && libraryPath != "") ? libraryPath : SteamNative.DefaultLibraryName();
+            if ((libraryPath == null || libraryPath.Length == 0) && Steam.NativeHandle != 0) {
+                this.libHandle = Steam.NativeHandle;
+                this.ownsHandle = false;
+                this.BindTransportSymbols(this.libHandle);
+                this.lastError = "";
+                return true;
+            }
+            string path = (libraryPath != null && libraryPath.Length > 0) ? libraryPath : Steam.DefaultLibraryName();
             nint h = Interop.Load(path);
             if (h == 0) {
                 this.lastError = "Steamworks native library not found: " + path;
                 return false;
             }
             this.libHandle = h;
-            if (this.scratchBuf == 0) { this.scratchBuf = NativeMemory.Alloc(16); }
-
-            this.fnInit = Interop.Symbol(h, "SteamAPI_Init");
-            this.fnInitFlat = Interop.Symbol(h, "SteamAPI_InitFlat");
-            this.fnRestartApp = Interop.Symbol(h, "SteamAPI_RestartAppIfNecessary");
-            this.fnShutdown = Interop.Symbol(h, "SteamAPI_Shutdown");
-            this.fnRunCallbacks = Interop.Symbol(h, "SteamAPI_RunCallbacks");
-
-            this.fnMatchmaking = SteamNative.FirstSymbol(h, "SteamAPI_SteamMatchmaking_v009", "SteamMatchmaking");
-            this.fnNetworkingSockets = SteamNative.FirstSymbol(h, "SteamAPI_SteamNetworkingSockets_SteamAPI_v012", "SteamAPI_SteamNetworkingSockets_v009");
-            this.fnUserStats = SteamNative.FirstSymbol(h, "SteamAPI_SteamUserStats_v013", "SteamAPI_SteamUserStats_v012", "SteamAPI_SteamUserStats_v011");
-            this.fnRemoteStorage = SteamNative.FirstSymbol(h, "SteamAPI_SteamRemoteStorage_v016", "SteamAPI_SteamRemoteStorage_v014");
-            this.fnUtils = SteamNative.FirstSymbol(h, "SteamAPI_SteamUtils_v010", "SteamAPI_SteamUtils_v009");
-            this.fnApps = SteamNative.FirstSymbol(h, "SteamAPI_SteamApps_v008", "SteamApps");
-
-            this.fnCreateLobby = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_CreateLobby");
-            this.fnJoinLobby = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_JoinLobby");
-            this.fnLeaveLobby = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_LeaveLobby");
-            this.fnGetNumLobbyMembers = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers");
-            this.fnGetLobbyMemberByIndex = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex");
-            this.fnGetLobbyOwner = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetLobbyOwner");
-            this.fnSetLobbyData = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_SetLobbyData");
-            this.fnGetLobbyData = Interop.Symbol(h, "SteamAPI_ISteamMatchmaking_GetLobbyData");
-
-            this.fnInitRelay = Interop.Symbol(h, "SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess");
-            this.fnListenP2P = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P");
-            this.fnConnectP2P = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_ConnectP2P");
-            this.fnAcceptConn = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_AcceptConnection");
-            this.fnCloseConn = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_CloseConnection");
-            this.fnSendMsg = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_SendMessageToConnection");
-            this.fnRecvMsgs = Interop.Symbol(h, "SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnConnection");
-
-            this.fnRequestCurrentStats = Interop.Symbol(h, "SteamAPI_ISteamUserStats_RequestCurrentStats");
-            this.fnSetAchievement = Interop.Symbol(h, "SteamAPI_ISteamUserStats_SetAchievement");
-            this.fnGetAchievement = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetAchievement");
-            this.fnClearAchievement = Interop.Symbol(h, "SteamAPI_ISteamUserStats_ClearAchievement");
-            this.fnIndicateProgress = Interop.Symbol(h, "SteamAPI_ISteamUserStats_IndicateAchievementProgress");
-            this.fnGetStatInt = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetStatInt32");
-            this.fnGetStatFloat = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetStatFloat");
-            this.fnSetStatInt = Interop.Symbol(h, "SteamAPI_ISteamUserStats_SetStatInt32");
-            this.fnSetStatFloat = Interop.Symbol(h, "SteamAPI_ISteamUserStats_SetStatFloat");
-            this.fnStoreStats = Interop.Symbol(h, "SteamAPI_ISteamUserStats_StoreStats");
-
-            this.fnCloudAccount = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount");
-            this.fnCloudApp = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp");
-            this.fnFileWrite = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileWrite");
-            this.fnFileRead = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileRead");
-            this.fnFileExists = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileExists");
-            this.fnFileSize = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_GetFileSize");
-            this.fnFileDelete = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileDelete");
-
-            this.fnIsOverlayEnabled = Interop.Symbol(h, "SteamAPI_ISteamUtils_IsOverlayEnabled");
-            this.fnIsOnDeck = Interop.Symbol(h, "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck");
-            this.fnGetGameLanguage = Interop.Symbol(h, "SteamAPI_ISteamApps_GetCurrentGameLanguage");
-
+            this.ownsHandle = true;
+            this.BindTransportSymbols(h);
             this.lastError = "";
             return true;
         }
     }
 
-    public bool Initialize(string libraryPath) {
+    public bool Initialize(string libraryPath = "") {
         lock (this) {
             if (this.initialized) { return true; }
             bool loadedHere = this.libHandle == 0;
             if (!this.Load(libraryPath)) { return false; }
-            if (this.fnInitFlat != 0) {
-                nint errBuf = NativeMemory.Alloc(1024);
-                NativeMemory.Fill(errBuf, 0, 1024);
-                try {
-                    SteamInitFlatFn initFlat = (SteamInitFlatFn)this.fnInitFlat;
-                    int rc = initFlat(errBuf);
-                    if (rc != 0) {
-                        string detail = SteamNative.ReadCString(errBuf, 1024);
-                        if (loadedHere) { this.DisposeLocked(); }
-                        this.lastError = detail.Length > 0 ? ("SteamAPI_InitFlat failed: " + detail) : ("SteamAPI_InitFlat rc=" + rc.ToString());
-                        return false;
-                    }
-                    this.initialized = true;
-                } finally {
-                    NativeMemory.Free(errBuf);
-                }
-            } else {
-                if (this.fnInit == 0) {
-                    if (loadedHere) { this.DisposeLocked(); }
-                    this.lastError = "SteamAPI_Init symbol missing";
-                    return false;
-                }
-                SteamInitFn initFn = (SteamInitFn)this.fnInit;
-                if (!initFn()) {
-                    if (loadedHere) { this.DisposeLocked(); }
-                    this.lastError = "SteamAPI_Init returned false (is Steam client running and steam_appid.txt present?)";
-                    return false;
-                }
+            if (!this.ownsHandle && Steam.IsNativeConnected) {
                 this.initialized = true;
+                this.ownsSession = false;
+                return true;
             }
-            if (this.fnRequestCurrentStats != 0) {
-                nint statsIf = this.UserStatsInterface();
-                if (statsIf != 0) {
-                    SteamSelfBoolFn req = (SteamSelfBoolFn)this.fnRequestCurrentStats;
-                    req(statsIf);
-                }
+            string err = "";
+            if (!Steam.TryNativeInit(this.fnInitFlat, this.fnInit, out err)) {
+                if (loadedHere) { this.DisposeLocked(); }
+                this.lastError = err;
+                return false;
             }
+            this.initialized = true;
+            this.ownsSession = true;
             return true;
         }
-    }
-
-    public bool Initialize() {
-        return this.Initialize("");
     }
 
     public bool RestartAppIfNecessary(uint appId, string libraryPath = "") {
@@ -234,72 +146,37 @@ public partial class SteamNative : IDisposable {
 
     public void RunCallbacks() {
         lock (this) {
-            if (!this.initialized || this.fnRunCallbacks == 0) { return; }
-            SteamVoidFn run = (SteamVoidFn)this.fnRunCallbacks;
-            run();
+            if (!this.initialized) { return; }
+            if (!this.ownsSession && Steam.IsNativeConnected) {
+                Steam.Pump();
+                return;
+            }
+            if (this.fnRunCallbacks != 0) {
+                SteamVoidFn run = (SteamVoidFn)this.fnRunCallbacks;
+                run();
+            }
         }
     }
 
     public void Shutdown() {
-        lock (this) {
-            this.ShutdownLocked();
-        }
+        lock (this) { this.ShutdownLocked(); }
     }
 
     private void ShutdownLocked() {
-        if (this.initialized && this.fnShutdown != 0) {
+        if (this.initialized && this.ownsSession && this.fnShutdown != 0) {
             SteamVoidFn stop = (SteamVoidFn)this.fnShutdown;
             stop();
         }
         this.initialized = false;
+        this.ownsSession = false;
     }
 
     public nint MatchmakingInterface() {
-        lock (this) {
-            if (!this.initialized || this.fnMatchmaking == 0) { return 0; }
-            SteamInterfaceFn getIf = (SteamInterfaceFn)this.fnMatchmaking;
-            return getIf();
-        }
+        lock (this) { return this.initialized ? Steam.CallIface(this.fnMatchmaking) : 0; }
     }
 
     public nint NetworkingSocketsInterface() {
-        lock (this) {
-            if (!this.initialized || this.fnNetworkingSockets == 0) { return 0; }
-            SteamInterfaceFn getIf = (SteamInterfaceFn)this.fnNetworkingSockets;
-            return getIf();
-        }
-    }
-
-    public nint UserStatsInterface() {
-        lock (this) {
-            if (!this.initialized || this.fnUserStats == 0) { return 0; }
-            SteamInterfaceFn getIf = (SteamInterfaceFn)this.fnUserStats;
-            return getIf();
-        }
-    }
-
-    public nint RemoteStorageInterface() {
-        lock (this) {
-            if (!this.initialized || this.fnRemoteStorage == 0) { return 0; }
-            SteamInterfaceFn getIf = (SteamInterfaceFn)this.fnRemoteStorage;
-            return getIf();
-        }
-    }
-
-    public nint UtilsInterface() {
-        lock (this) {
-            if (!this.initialized || this.fnUtils == 0) { return 0; }
-            SteamInterfaceFn getIf = (SteamInterfaceFn)this.fnUtils;
-            return getIf();
-        }
-    }
-
-    public nint AppsInterface() {
-        lock (this) {
-            if (!this.initialized || this.fnApps == 0) { return 0; }
-            SteamInterfaceFn getIf = (SteamInterfaceFn)this.fnApps;
-            return getIf();
-        }
+        lock (this) { return this.initialized ? Steam.CallIface(this.fnNetworkingSockets) : 0; }
     }
 
     public ulong CreateLobby(int lobbyType, int maxMembers) {
@@ -366,24 +243,12 @@ public partial class SteamNative : IDisposable {
         }
     }
 
-    private static string ReadCString(nint ptr, int maxLen) {
-        if (ptr == 0 || maxLen <= 0) { return ""; }
-        Span<byte> buf = new Span<byte>(ptr, maxLen);
-        int len = 0;
-        while (len < maxLen && buf[len] != 0) {
-            len = len + 1;
-        }
-        if (len == 0) { return ""; }
-        return NativeMemory.GetString(ptr, 0, len);
-    }
-
     public string GetLobbyData(ulong steamIdLobby, string key) {
         lock (this) {
             nint iface = this.MatchmakingInterface();
             if (iface == 0 || this.fnGetLobbyData == 0) { return ""; }
             SteamGetLobbyDataFn call = (SteamGetLobbyDataFn)this.fnGetLobbyData;
-            nint raw = call(iface, steamIdLobby, key != null ? key : "");
-            return SteamNative.ReadCString(raw, 8192);
+            return Steam.ReadUtf8Z(call(iface, steamIdLobby, key != null ? key : ""), 8192);
         }
     }
 
@@ -418,9 +283,7 @@ public partial class SteamNative : IDisposable {
         if (payload == null || payload.Length == 0) { return -1; }
         lock (this) {
             nint iface = this.NetworkingSocketsInterface();
-            if (iface == 0 || this.fnSendMsg == 0) {
-                return -1;
-            }
+            if (iface == 0 || this.fnSendMsg == 0) { return -1; }
             nint raw = NativeMemory.Alloc(payload.Length);
             if (raw == 0) { return -1; }
             try {
@@ -434,21 +297,16 @@ public partial class SteamNative : IDisposable {
     }
 
     public void Dispose() {
-        lock (this) {
-            this.DisposeLocked();
-        }
+        lock (this) { this.DisposeLocked(); }
     }
 
     private void DisposeLocked() {
         this.ShutdownLocked();
-        if (this.scratchBuf != 0) {
-            NativeMemory.Free(this.scratchBuf);
-            this.scratchBuf = 0;
-        }
-        if (this.libHandle != 0) {
+        if (this.libHandle != 0 && this.ownsHandle) {
             Interop.Unload(this.libHandle);
-            this.libHandle = 0;
         }
+        this.libHandle = 0;
+        this.ownsHandle = false;
         this.fnInit = 0;
         this.fnInitFlat = 0;
         this.fnRestartApp = 0;
@@ -456,10 +314,6 @@ public partial class SteamNative : IDisposable {
         this.fnRunCallbacks = 0;
         this.fnMatchmaking = 0;
         this.fnNetworkingSockets = 0;
-        this.fnUserStats = 0;
-        this.fnRemoteStorage = 0;
-        this.fnUtils = 0;
-        this.fnApps = 0;
         this.fnCreateLobby = 0;
         this.fnJoinLobby = 0;
         this.fnLeaveLobby = 0;
@@ -468,32 +322,11 @@ public partial class SteamNative : IDisposable {
         this.fnGetLobbyOwner = 0;
         this.fnSetLobbyData = 0;
         this.fnGetLobbyData = 0;
-        this.fnInitRelay = 0;
         this.fnListenP2P = 0;
         this.fnConnectP2P = 0;
         this.fnAcceptConn = 0;
         this.fnCloseConn = 0;
         this.fnSendMsg = 0;
         this.fnRecvMsgs = 0;
-        this.fnRequestCurrentStats = 0;
-        this.fnSetAchievement = 0;
-        this.fnGetAchievement = 0;
-        this.fnClearAchievement = 0;
-        this.fnIndicateProgress = 0;
-        this.fnGetStatInt = 0;
-        this.fnGetStatFloat = 0;
-        this.fnSetStatInt = 0;
-        this.fnSetStatFloat = 0;
-        this.fnStoreStats = 0;
-        this.fnCloudAccount = 0;
-        this.fnCloudApp = 0;
-        this.fnFileWrite = 0;
-        this.fnFileRead = 0;
-        this.fnFileExists = 0;
-        this.fnFileSize = 0;
-        this.fnFileDelete = 0;
-        this.fnIsOverlayEnabled = 0;
-        this.fnIsOnDeck = 0;
-        this.fnGetGameLanguage = 0;
     }
 }

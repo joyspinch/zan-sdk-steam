@@ -169,32 +169,9 @@ public class Steam {
             return false;
         }
 
-        if (Steam.fnInitFlat != 0) {
-            nint err = NativeMemory.Alloc(1024);
-            NativeMemory.Fill(err, 0, 1024);
-            int rc = 0;
-            string detail = "";
-            try {
-                SteamInitFlatFn initFlat = (SteamInitFlatFn)Steam.fnInitFlat;
-                rc = initFlat(err);
-                detail = Steam.ReadUtf8Z(err, 1024);
-            } finally {
-                NativeMemory.Free(err);
-            }
-            if (rc != 0) {
-                Steam.status = "local-zan active (SteamAPI_InitFlat rc=" + rc.ToString() + ": " + detail + ")";
-                Steam.UnloadNativeOnly();
-                return false;
-            }
-        } else if (Steam.fnInitLegacy != 0) {
-            SteamInitFn initFn = (SteamInitFn)Steam.fnInitLegacy;
-            if (!initFn()) {
-                Steam.status = "local-zan active (Steam client offline)";
-                Steam.UnloadNativeOnly();
-                return false;
-            }
-        } else {
-            Steam.status = "local-zan active (SteamAPI_Init symbol missing)";
+        string initErr = "";
+        if (!Steam.TryNativeInit(Steam.fnInitFlat, Steam.fnInitLegacy, out initErr)) {
+            Steam.status = "local-zan active (" + initErr + ")";
             Steam.UnloadNativeOnly();
             return false;
         }
@@ -206,10 +183,10 @@ public class Steam {
         Steam.msgBuf = NativeMemory.Alloc(Steam.CB_MSG_SIZE);
         Steam.scratch = NativeMemory.Alloc(16);
 
-        Steam.ifaceUserStats = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamUserStats_v013", "SteamAPI_SteamUserStats_v012", "SteamAPI_SteamUserStats_v011"));
-        Steam.ifaceUtils = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamUtils_v010", "SteamAPI_SteamUtils_v009", ""));
-        Steam.ifaceApps = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamApps_v008", "SteamApps", ""));
-        Steam.ifaceRemote = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamRemoteStorage_v016", "SteamAPI_SteamRemoteStorage_v014", ""));
+        Steam.ifaceUserStats = Steam.CallIface(Steam.FirstSymbol(Steam.lib, "SteamAPI_SteamUserStats_v013", "SteamAPI_SteamUserStats_v012", "SteamAPI_SteamUserStats_v011"));
+        Steam.ifaceUtils = Steam.CallIface(Steam.FirstSymbol(Steam.lib, "SteamAPI_SteamUtils_v010", "SteamAPI_SteamUtils_v009", ""));
+        Steam.ifaceApps = Steam.CallIface(Steam.FirstSymbol(Steam.lib, "SteamAPI_SteamApps_v008", "SteamApps", ""));
+        Steam.ifaceRemote = Steam.CallIface(Steam.FirstSymbol(Steam.lib, "SteamAPI_SteamRemoteStorage_v016", "SteamAPI_SteamRemoteStorage_v014", ""));
 
         Steam.nativeActive = true;
         Steam.status = "active (steam-ipc+zan)";
@@ -221,20 +198,32 @@ public class Steam {
         return true;
     }
 
-    private static nint FirstSym(nint h, string a, string b, string c) {
+    public static string DefaultLibraryName() {
+        #if WINDOWS
+        return "steam_api64.dll";
+        #elif MACOS
+        return "libsteam_api.dylib";
+        #else
+        return "libsteam_api.so";
+        #endif
+    }
+
+    internal static nint NativeHandle { get { return Steam.nativeActive ? Steam.lib : 0; } }
+
+    internal static nint FirstSymbol(nint h, string a, string b, string c = "") {
         nint p = Interop.Symbol(h, a);
         if (p != 0) {
             if (a.StartsWith("SteamAPI_SteamUserStats")) { Steam.userStatsVer = a; }
             return p;
         }
-        if (b.Length > 0) {
+        if (b != null && b.Length > 0) {
             p = Interop.Symbol(h, b);
             if (p != 0) {
                 if (b.StartsWith("SteamAPI_SteamUserStats")) { Steam.userStatsVer = b; }
                 return p;
             }
         }
-        if (c.Length > 0) {
+        if (c != null && c.Length > 0) {
             p = Interop.Symbol(h, c);
             if (p != 0) {
                 if (c.StartsWith("SteamAPI_SteamUserStats")) { Steam.userStatsVer = c; }
@@ -244,10 +233,42 @@ public class Steam {
         return 0;
     }
 
-    private static nint CallIface(nint fn) {
+    internal static nint CallIface(nint fn) {
         if (fn == 0) { return 0; }
         SteamInterfaceFn getter = (SteamInterfaceFn)fn;
         return getter();
+    }
+
+    internal static bool TryNativeInit(nint fnFlat, nint fnLegacy, out string error) {
+        error = "";
+        if (fnFlat != 0) {
+            nint err = NativeMemory.Alloc(1024);
+            NativeMemory.Fill(err, 0, 1024);
+            int rc = 0;
+            string detail = "";
+            try {
+                SteamInitFlatFn initFlat = (SteamInitFlatFn)fnFlat;
+                rc = initFlat(err);
+                detail = Steam.ReadUtf8Z(err, 1024);
+            } finally {
+                NativeMemory.Free(err);
+            }
+            if (rc != 0) {
+                error = detail.Length > 0 ? ("SteamAPI_InitFlat failed: " + detail) : ("SteamAPI_InitFlat rc=" + rc.ToString());
+                return false;
+            }
+            return true;
+        }
+        if (fnLegacy != 0) {
+            SteamInitFn initFn = (SteamInitFn)fnLegacy;
+            if (!initFn()) {
+                error = "SteamAPI_Init returned false";
+                return false;
+            }
+            return true;
+        }
+        error = "SteamAPI_Init symbol missing";
+        return false;
     }
 
     private static string ExeDir() {
@@ -269,7 +290,7 @@ public class Steam {
         } else {
             string env = Interop.EnvVar("ZAN_STEAM_LIB");
             if (env != null && env.Length > 0) { cands.Add(env); }
-            string name = SteamNative.DefaultLibraryName();
+            string name = Steam.DefaultLibraryName();
             string dir = Steam.ExeDir();
             if (dir.Length > 0) {
                 cands.Add(dir + "/" + name);
@@ -331,7 +352,7 @@ public class Steam {
         return true;
     }
 
-    private static string ReadUtf8Z(nint ptr, int maxLen) {
+    internal static string ReadUtf8Z(nint ptr, int maxLen) {
         if (ptr == 0 || maxLen <= 0) { return ""; }
         Span<byte> buf = new Span<byte>(ptr, maxLen);
         int len = 0;
