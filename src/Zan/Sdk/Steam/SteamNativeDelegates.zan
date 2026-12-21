@@ -21,6 +21,12 @@ public delegate int SteamSendMsgFn(nint iface, int hConn, nint data, int cbData,
 public delegate bool SteamSetLobbyDataFn(nint iface, ulong steamIdLobby, string key, string val);
 public delegate void SteamVoidFn();
 
+// ManualDispatch 回调泵委托（纯 Zan 轮询派发，零 C++ 虚表依赖）
+public delegate int SteamGetPipeFn();
+public delegate void SteamPipeVoidFn(int pipe);
+public delegate bool SteamNextCallbackFn(int pipe, nint msg);
+public delegate bool SteamCallResultFn(int pipe, ulong hCall, nint buf, int cub, int expected, nint failed);
+
 // ISteamUserStats / ISteamRemoteStorage / ISteamUtils / ISteamApps flat C API 委托
 public delegate bool SteamSelfBoolFn(nint self);
 public delegate bool SteamSelfStrFn(nint self, string name);
@@ -31,6 +37,8 @@ public delegate bool SteamSelfStrUUFn(nint self, string name, uint cur, uint max
 public delegate bool SteamSelfFlagFn(nint self, bool flag);
 public delegate uint SteamSelfUIntFn(nint self);
 public delegate nint SteamSelfPtrFn(nint self);
+public delegate nint SteamSelfIdxPtrFn(nint self, uint index);
+public delegate void SteamSelfSetIntFn(nint self, int val);
 public delegate bool SteamCloudWriteFn(nint self, string name, nint data, int len);
 public delegate int SteamCloudReadFn(nint self, string name, nint data, int cap);
 public delegate int SteamCloudSizeFn(nint self, string name);

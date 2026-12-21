@@ -1,0 +1,824 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Zan.Sdk.Steam;
+
+// Zan 统一游戏侧 Steam 运行时门面（纯 Zan 自治状态引擎 + ManualDispatch 进程间通讯双模同步）：
+// 1. 纯 Zan 零 DLL 自治内核（SteamLocalStore）：在开发机、CI、DRM-Free 独立发行或 Steam 未启动时，
+//    成就解锁、整型/浮点统计、强类型 JSON 云存档（CloudWriteJson<T>/CloudReadJson<T>）与语言回退 100% 由纯 Zan 原生执行并原子落盘，
+//    游戏业务代码无需编写两套成就/存档系统；
+// 2. Steam 客户端 IPC 桥（仅跨越 Valve 闭源桌面进程管道 HSteamPipe 用于 Shift+Tab Overlay 与弹窗）：
+//    采用纯 Zan ManualDispatch 轮询状态机（彻底取代无效的 C++ 虚表 RunCallbacks），自动完成统计未就绪前排队去重、
+//    离线纯 Zan 成就上线补推、单帧合并 StoreStats、Overlay 暂停事件与 SteamShutdown 退出信号派发。
+public class Steam {
+    private const int CB_MSG_SIZE = 32;
+    private const int CB_OFF_ID = 4;
+    private const int CB_OFF_PARAM = 8;
+    private const int CB_OFF_SIZE = 16;
+
+    private const int CB_OVERLAY_ACTIVATED = 331;
+    private const int CB_API_CALL_COMPLETED = 703;
+    private const int CB_STEAM_SHUTDOWN = 704;
+    private const int CB_USER_STATS_RECEIVED = 1101;
+    private const int CB_USER_STATS_STORED = 1102;
+    private const int CB_USER_ACH_STORED = 1103;
+
+    private static SteamLocalStore local = null;
+    private static nint lib = 0;
+    private static bool ready = false;
+    private static bool nativeActive = false;
+    private static string status = "not initialized";
+    private static uint appId = 0u;
+    private static int pipe = 0;
+    private static nint msgBuf = 0;
+    private static nint scratch = 0;
+
+    private static nint fnRestartApp = 0;
+    private static nint fnInitFlat = 0;
+    private static nint fnInitLegacy = 0;
+    private static nint fnShutdown = 0;
+    private static nint fnGetPipe = 0;
+    private static nint fnMdInit = 0;
+    private static nint fnMdRunFrame = 0;
+    private static nint fnMdGetNext = 0;
+    private static nint fnMdFree = 0;
+    private static nint fnMdCallResult = 0;
+
+    private static nint ifaceUserStats = 0;
+    private static nint ifaceUtils = 0;
+    private static nint ifaceApps = 0;
+    private static nint ifaceRemote = 0;
+    private static string userStatsVer = "";
+
+    private static nint fnRequestCurrentStats = 0;
+    private static nint fnSetAchievement = 0;
+    private static nint fnGetAchievement = 0;
+    private static nint fnClearAchievement = 0;
+    private static nint fnIndicateProgress = 0;
+    private static nint fnGetNumAchievements = 0;
+    private static nint fnGetAchievementName = 0;
+    private static nint fnGetStatInt = 0;
+    private static nint fnGetStatFloat = 0;
+    private static nint fnSetStatInt = 0;
+    private static nint fnSetStatFloat = 0;
+    private static nint fnStoreStats = 0;
+    private static nint fnResetAllStats = 0;
+
+    private static nint fnGetAppId = 0;
+    private static nint fnIsOverlayEnabled = 0;
+    private static nint fnIsOnDeck = 0;
+    private static nint fnSetNotifPos = 0;
+    private static nint fnGetGameLanguage = 0;
+
+    private static nint fnCloudAccount = 0;
+    private static nint fnCloudApp = 0;
+    private static nint fnFileWrite = 0;
+    private static nint fnFileRead = 0;
+    private static nint fnFileExists = 0;
+    private static nint fnFileSize = 0;
+    private static nint fnFileDelete = 0;
+
+    private static bool statsReceived = false;
+    private static bool storeRequested = false;
+    private static bool statsDirty = false;
+    private static List<string> pendingAch = new List<string>();
+    private static List<string> pendingStatName = new List<string>();
+    private static List<int> pendingStatKind = new List<int>();
+    private static List<int> pendingStatInt = new List<int>();
+    private static List<float> pendingStatFloat = new List<float>();
+
+    private static bool overlayActive = false;
+    private static int overlayToggles = 0;
+    private static bool quitRequested = false;
+    private static bool restartRequested = false;
+    private static int storedCount = 0;
+    private static int lastStoreResult = 0;
+
+    public static string LibraryPath = "";
+    public static bool DebugApi = false;
+    public static Action<bool> OnOverlayChanged = null;
+
+    // 是否已完成初始化（无论走纯 Zan 本地自治引擎还是已连上 Steam 客户端均为 true）。
+    public static bool IsReady { get { return Steam.ready; } }
+    // 是否已连上本机 Steam 桌面客户端 IPC 管道。
+    public static bool Active { get { return Steam.nativeActive; } }
+    public static bool IsNativeConnected { get { return Steam.nativeActive; } }
+    public static string Mode { get { return Steam.nativeActive ? "steam-ipc+zan" : (Steam.ready ? "local-zan" : "uninitialized"); } }
+    public static string Status { get { return Steam.status; } }
+    public static SteamLocalStore Local { get { return Steam.EnsureLocal(); } }
+
+    public static bool OverlayActive { get { return Steam.overlayActive; } }
+    public static int OverlayToggleCount { get { return Steam.overlayToggles; } }
+    public static bool QuitRequested { get { return Steam.quitRequested; } }
+    public static bool RestartRequested { get { return Steam.restartRequested; } }
+    public static bool StatsReady { get { return Steam.nativeActive ? Steam.statsReceived : Steam.ready; } }
+    public static int StoredCount { get { return Steam.storedCount; } }
+    public static int LastStoreResult { get { return Steam.lastStoreResult; } }
+    public static int PendingCount { get { return Steam.pendingAch.Count + Steam.pendingStatName.Count; } }
+
+    private static SteamLocalStore EnsureLocal() {
+        if (Steam.local == null) {
+            Steam.local = new SteamLocalStore(Steam.appId, "");
+        }
+        return Steam.local;
+    }
+
+    public static void EnableLocalPersistence(string saveDir) {
+        Steam.EnsureLocal().BindDirectory(saveDir);
+    }
+
+    // 初始化统一运行时（即使无任何 DLL 或未开 Steam，纯 Zan 自治成就/统计/云存档也立即可用）。
+    // 返回值：是否同时附着上了本机 Steam 客户端 IPC（需要判断纯 Zan 自治就绪请看 Steam.IsReady）。
+    public static bool Init(uint appId, string localSaveDir = "") {
+        return Steam.InitImpl(appId, localSaveDir, false);
+    }
+
+    public static bool InitOrRestart(uint appId, string localSaveDir = "") {
+        return Steam.InitImpl(appId, localSaveDir, true);
+    }
+
+    private static bool InitImpl(uint id, string localSaveDir, bool restartCheck) {
+        Steam.appId = id;
+        if (Steam.local == null) {
+            Steam.local = new SteamLocalStore(id, localSaveDir);
+        } else if (localSaveDir != null && localSaveDir.Length > 0) {
+            Steam.local.BindDirectory(localSaveDir);
+        }
+        Steam.ready = true;
+        if (Steam.nativeActive) { return true; }
+
+        if (!Steam.TryLoadNativeLibrary()) {
+            return false;
+        }
+
+        if (restartCheck && Steam.fnRestartApp != 0) {
+            SteamRestartAppFn r = (SteamRestartAppFn)Steam.fnRestartApp;
+            if (r(id)) {
+                Steam.restartRequested = true;
+                Steam.status = "restart via Steam requested";
+                Steam.UnloadNativeOnly();
+                return false;
+            }
+        }
+
+        if (Steam.fnGetPipe == 0 || Steam.fnMdInit == 0 || Steam.fnMdRunFrame == 0 ||
+            Steam.fnMdGetNext == 0 || Steam.fnMdFree == 0) {
+            Steam.status = "local-zan active (steam_api lacks ManualDispatch exports)";
+            Steam.UnloadNativeOnly();
+            return false;
+        }
+
+        if (Steam.fnInitFlat != 0) {
+            nint err = NativeMemory.Alloc(1024);
+            NativeMemory.Fill(err, 0, 1024);
+            int rc = 0;
+            string detail = "";
+            try {
+                SteamInitFlatFn initFlat = (SteamInitFlatFn)Steam.fnInitFlat;
+                rc = initFlat(err);
+                detail = Steam.ReadUtf8Z(err, 1024);
+            } finally {
+                NativeMemory.Free(err);
+            }
+            if (rc != 0) {
+                Steam.status = "local-zan active (SteamAPI_InitFlat rc=" + rc.ToString() + ": " + detail + ")";
+                Steam.UnloadNativeOnly();
+                return false;
+            }
+        } else if (Steam.fnInitLegacy != 0) {
+            SteamInitFn initFn = (SteamInitFn)Steam.fnInitLegacy;
+            if (!initFn()) {
+                Steam.status = "local-zan active (Steam client offline)";
+                Steam.UnloadNativeOnly();
+                return false;
+            }
+        } else {
+            Steam.status = "local-zan active (SteamAPI_Init symbol missing)";
+            Steam.UnloadNativeOnly();
+            return false;
+        }
+
+        SteamVoidFn mdInit = (SteamVoidFn)Steam.fnMdInit;
+        mdInit();
+        SteamGetPipeFn gp = (SteamGetPipeFn)Steam.fnGetPipe;
+        Steam.pipe = gp();
+        Steam.msgBuf = NativeMemory.Alloc(Steam.CB_MSG_SIZE);
+        Steam.scratch = NativeMemory.Alloc(16);
+
+        Steam.ifaceUserStats = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamUserStats_v013", "SteamAPI_SteamUserStats_v012", "SteamAPI_SteamUserStats_v011"));
+        Steam.ifaceUtils = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamUtils_v010", "SteamAPI_SteamUtils_v009", ""));
+        Steam.ifaceApps = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamApps_v008", "SteamApps", ""));
+        Steam.ifaceRemote = Steam.CallIface(Steam.FirstSym(Steam.lib, "SteamAPI_SteamRemoteStorage_v016", "SteamAPI_SteamRemoteStorage_v014", ""));
+
+        Steam.nativeActive = true;
+        Steam.status = "active (steam-ipc+zan)";
+
+        if (Steam.ifaceUserStats != 0 && Steam.userStatsVer != "SteamAPI_SteamUserStats_v013" && Steam.fnRequestCurrentStats != 0) {
+            SteamSelfBoolFn req = (SteamSelfBoolFn)Steam.fnRequestCurrentStats;
+            req(Steam.ifaceUserStats);
+        }
+        return true;
+    }
+
+    private static nint FirstSym(nint h, string a, string b, string c) {
+        nint p = Interop.Symbol(h, a);
+        if (p != 0) {
+            if (a.StartsWith("SteamAPI_SteamUserStats")) { Steam.userStatsVer = a; }
+            return p;
+        }
+        if (b.Length > 0) {
+            p = Interop.Symbol(h, b);
+            if (p != 0) {
+                if (b.StartsWith("SteamAPI_SteamUserStats")) { Steam.userStatsVer = b; }
+                return p;
+            }
+        }
+        if (c.Length > 0) {
+            p = Interop.Symbol(h, c);
+            if (p != 0) {
+                if (c.StartsWith("SteamAPI_SteamUserStats")) { Steam.userStatsVer = c; }
+                return p;
+            }
+        }
+        return 0;
+    }
+
+    private static nint CallIface(nint fn) {
+        if (fn == 0) { return 0; }
+        SteamInterfaceFn getter = (SteamInterfaceFn)fn;
+        return getter();
+    }
+
+    private static string ExeDir() {
+        string p = Environment.ProcessPath;
+        if (p == null || p.Length == 0) { return ""; }
+        for (int i = p.Length - 1; i >= 0; i = i - 1) {
+            int c = p[i] & 255;
+            if (c == 47 || c == 92) {
+                return i > 0 ? p.Substring(0, i) : "";
+            }
+        }
+        return "";
+    }
+
+    private static bool TryLoadNativeLibrary() {
+        List<string> cands = new List<string>(5);
+        if (Steam.LibraryPath != null && Steam.LibraryPath.Length > 0) {
+            cands.Add(Steam.LibraryPath);
+        } else {
+            string env = Interop.EnvVar("ZAN_STEAM_LIB");
+            if (env != null && env.Length > 0) { cands.Add(env); }
+            string name = SteamNative.DefaultLibraryName();
+            string dir = Steam.ExeDir();
+            if (dir.Length > 0) {
+                cands.Add(dir + "/" + name);
+                #if MACOS
+                cands.Add(dir + "/../Frameworks/" + name);
+                #endif
+            }
+            cands.Add(name);
+        }
+
+        nint h = 0;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            h = Interop.Load(cands[i]);
+            if (h != 0) { break; }
+        }
+        if (h == 0) {
+            Steam.status = "local-zan active (no steam_api dynamic library)";
+            return false;
+        }
+        Steam.lib = h;
+        Steam.fnRestartApp = Interop.Symbol(h, "SteamAPI_RestartAppIfNecessary");
+        Steam.fnInitFlat = Interop.Symbol(h, "SteamAPI_InitFlat");
+        Steam.fnInitLegacy = Interop.Symbol(h, "SteamAPI_Init");
+        Steam.fnShutdown = Interop.Symbol(h, "SteamAPI_Shutdown");
+        Steam.fnGetPipe = Interop.Symbol(h, "SteamAPI_GetHSteamPipe");
+        Steam.fnMdInit = Interop.Symbol(h, "SteamAPI_ManualDispatch_Init");
+        Steam.fnMdRunFrame = Interop.Symbol(h, "SteamAPI_ManualDispatch_RunFrame");
+        Steam.fnMdGetNext = Interop.Symbol(h, "SteamAPI_ManualDispatch_GetNextCallback");
+        Steam.fnMdFree = Interop.Symbol(h, "SteamAPI_ManualDispatch_FreeLastCallback");
+        Steam.fnMdCallResult = Interop.Symbol(h, "SteamAPI_ManualDispatch_GetAPICallResult");
+
+        Steam.fnRequestCurrentStats = Interop.Symbol(h, "SteamAPI_ISteamUserStats_RequestCurrentStats");
+        Steam.fnSetAchievement = Interop.Symbol(h, "SteamAPI_ISteamUserStats_SetAchievement");
+        Steam.fnGetAchievement = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetAchievement");
+        Steam.fnClearAchievement = Interop.Symbol(h, "SteamAPI_ISteamUserStats_ClearAchievement");
+        Steam.fnIndicateProgress = Interop.Symbol(h, "SteamAPI_ISteamUserStats_IndicateAchievementProgress");
+        Steam.fnGetNumAchievements = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetNumAchievements");
+        Steam.fnGetAchievementName = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetAchievementName");
+        Steam.fnGetStatInt = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetStatInt32");
+        Steam.fnGetStatFloat = Interop.Symbol(h, "SteamAPI_ISteamUserStats_GetStatFloat");
+        Steam.fnSetStatInt = Interop.Symbol(h, "SteamAPI_ISteamUserStats_SetStatInt32");
+        Steam.fnSetStatFloat = Interop.Symbol(h, "SteamAPI_ISteamUserStats_SetStatFloat");
+        Steam.fnStoreStats = Interop.Symbol(h, "SteamAPI_ISteamUserStats_StoreStats");
+        Steam.fnResetAllStats = Interop.Symbol(h, "SteamAPI_ISteamUserStats_ResetAllStats");
+
+        Steam.fnGetAppId = Interop.Symbol(h, "SteamAPI_ISteamUtils_GetAppID");
+        Steam.fnIsOverlayEnabled = Interop.Symbol(h, "SteamAPI_ISteamUtils_IsOverlayEnabled");
+        Steam.fnIsOnDeck = Interop.Symbol(h, "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck");
+        Steam.fnSetNotifPos = Interop.Symbol(h, "SteamAPI_ISteamUtils_SetOverlayNotificationPosition");
+        Steam.fnGetGameLanguage = Interop.Symbol(h, "SteamAPI_ISteamApps_GetCurrentGameLanguage");
+
+        Steam.fnCloudAccount = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount");
+        Steam.fnCloudApp = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp");
+        Steam.fnFileWrite = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileWrite");
+        Steam.fnFileRead = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileRead");
+        Steam.fnFileExists = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileExists");
+        Steam.fnFileSize = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_GetFileSize");
+        Steam.fnFileDelete = Interop.Symbol(h, "SteamAPI_ISteamRemoteStorage_FileDelete");
+        return true;
+    }
+
+    private static string ReadUtf8Z(nint ptr, int maxLen) {
+        if (ptr == 0 || maxLen <= 0) { return ""; }
+        Span<byte> buf = new Span<byte>(ptr, maxLen);
+        int len = 0;
+        while (len < maxLen && buf[len] != 0) { len = len + 1; }
+        return len > 0 ? NativeMemory.GetString(ptr, 0, len) : "";
+    }
+
+    // 每帧轮询：纯 Zan 本地脏数据按需刷盘 + Steam IPC ManualDispatch 回调派发与单帧合并 StoreStats。
+    public static void Pump() {
+        if (!Steam.nativeActive) { return; }
+        SteamPipeVoidFn run = (SteamPipeVoidFn)Steam.fnMdRunFrame;
+        run(Steam.pipe);
+        SteamNextCallbackFn next = (SteamNextCallbackFn)Steam.fnMdGetNext;
+        SteamPipeVoidFn free = (SteamPipeVoidFn)Steam.fnMdFree;
+        int guard = 0;
+        while (guard < 256 && next(Steam.pipe, Steam.msgBuf)) {
+            guard = guard + 1;
+            int id = Marshal.ReadInt32(Steam.msgBuf, Steam.CB_OFF_ID);
+            nint p = Marshal.ReadIntPtr(Steam.msgBuf, Steam.CB_OFF_PARAM);
+            int size = Marshal.ReadInt32(Steam.msgBuf, Steam.CB_OFF_SIZE);
+            Steam.DispatchCallback(id, p, size);
+            free(Steam.pipe);
+        }
+        if (Steam.statsReceived && (Steam.storeRequested || Steam.pendingAch.Count > 0 || Steam.pendingStatName.Count > 0)) {
+            Steam.FlushPendingToNative();
+            if (Steam.storeRequested) { Steam.DoNativeStore(); }
+        }
+    }
+
+    private static void DispatchCallback(int id, nint p, int size) {
+        if (id == Steam.CB_OVERLAY_ACTIVATED && size >= 1) {
+            bool on = Marshal.ReadByte(p, 0) != 0;
+            if (on != Steam.overlayActive) {
+                Steam.overlayActive = on;
+                Steam.overlayToggles = Steam.overlayToggles + 1;
+                if (Steam.OnOverlayChanged != null) { Steam.OnOverlayChanged(on); }
+            }
+        } else if (id == Steam.CB_USER_STATS_RECEIVED && size >= 12) {
+            ulong gid = (ulong)Marshal.ReadInt64(p, 0);
+            uint cbApp = (uint)(gid & 16777215UL);
+            if (cbApp == Steam.appId || Steam.appId == 0u) {
+                Steam.statsReceived = true;
+                Steam.SyncLocalToNativeQueue();
+            }
+        } else if (id == Steam.CB_USER_STATS_STORED && size >= 12) {
+            Steam.storedCount = Steam.storedCount + 1;
+            Steam.lastStoreResult = Marshal.ReadInt32(p, 8);
+        } else if (id == Steam.CB_STEAM_SHUTDOWN) {
+            Steam.quitRequested = true;
+        } else if (id == Steam.CB_API_CALL_COMPLETED && size >= 16) {
+            ulong h = (ulong)Marshal.ReadInt64(p, 0);
+            int cb = Marshal.ReadInt32(p, 8);
+            int cub = Marshal.ReadInt32(p, 12);
+            if (Steam.fnMdCallResult != 0 && cub > 0 && cub < 65536) {
+                nint buf = NativeMemory.Alloc(cub);
+                try {
+                    NativeMemory.Fill(Steam.scratch, 0, 16);
+                    SteamCallResultFn fetch = (SteamCallResultFn)Steam.fnMdCallResult;
+                    fetch(Steam.pipe, h, buf, cub, cb, Steam.scratch);
+                } finally {
+                    NativeMemory.Free(buf);
+                }
+            }
+        }
+    }
+
+    // Steam 统计拉取完成后，将纯 Zan 离线解锁过的成就与统计自动排队补推上云。
+    private static void SyncLocalToNativeQueue() {
+        if (Steam.local == null) { return; }
+        List<string> unlocked = Steam.local.UnlockedNames();
+        for (int i = 0; i < unlocked.Count; i = i + 1) {
+            string a = unlocked[i];
+            if (!Steam.IsUnlockedNativeOnly(a) && !Steam.pendingAch.Contains(a)) {
+                Steam.pendingAch.Add(a);
+            }
+        }
+    }
+
+    public static void Shutdown() {
+        if (Steam.local != null) {
+            Steam.local.Flush();
+        }
+        if (Steam.nativeActive) {
+            if (Steam.statsReceived) {
+                Steam.FlushPendingToNative();
+                if (Steam.statsDirty || Steam.storeRequested) { Steam.DoNativeStore(); }
+            }
+            if (Steam.fnShutdown != 0) {
+                SteamVoidFn s = (SteamVoidFn)Steam.fnShutdown;
+                s();
+            }
+            Steam.nativeActive = false;
+        }
+        Steam.UnloadNativeOnly();
+        Steam.ready = false;
+        Steam.status = "shut down";
+    }
+
+    public static void ResetForTests() {
+        Steam.Shutdown();
+        Steam.local = null;
+        Steam.appId = 0u;
+        Steam.statsReceived = false;
+        Steam.storeRequested = false;
+        Steam.statsDirty = false;
+        Steam.pendingAch.Clear();
+        Steam.pendingStatName.Clear();
+        Steam.pendingStatKind.Clear();
+        Steam.pendingStatInt.Clear();
+        Steam.pendingStatFloat.Clear();
+        Steam.overlayActive = false;
+        Steam.overlayToggles = 0;
+        Steam.quitRequested = false;
+        Steam.restartRequested = false;
+        Steam.storedCount = 0;
+        Steam.lastStoreResult = 0;
+        Steam.LibraryPath = "";
+        Steam.OnOverlayChanged = null;
+        Steam.DebugApi = false;
+        Steam.status = "not initialized";
+    }
+
+    private static void UnloadNativeOnly() {
+        if (Steam.msgBuf != 0) { NativeMemory.Free(Steam.msgBuf); Steam.msgBuf = 0; }
+        if (Steam.scratch != 0) { NativeMemory.Free(Steam.scratch); Steam.scratch = 0; }
+        if (Steam.lib != 0) { Interop.Unload(Steam.lib); Steam.lib = 0; }
+        Steam.ifaceUserStats = 0;
+        Steam.ifaceUtils = 0;
+        Steam.ifaceApps = 0;
+        Steam.ifaceRemote = 0;
+        Steam.pipe = 0;
+    }
+
+    // ---- 成就（纯 Zan 自治真源 + Steam IPC 幂等同步） ----
+
+    public static bool Unlock(string apiName) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        SteamLocalStore store = Steam.EnsureLocal();
+        store.Unlock(apiName);
+        store.Flush();
+
+        if (!Steam.nativeActive || Steam.ifaceUserStats == 0 || Steam.fnSetAchievement == 0) {
+            return true;
+        }
+        if (!Steam.statsReceived) {
+            if (!Steam.pendingAch.Contains(apiName)) { Steam.pendingAch.Add(apiName); }
+            return true;
+        }
+        SteamSelfStrFn setAch = (SteamSelfStrFn)Steam.fnSetAchievement;
+        if (setAch(Steam.ifaceUserStats, apiName)) {
+            Steam.storeRequested = true;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsUnlockedNativeOnly(string apiName) {
+        if (!Steam.nativeActive || !Steam.statsReceived || Steam.ifaceUserStats == 0 || Steam.fnGetAchievement == 0) {
+            return false;
+        }
+        Marshal.WriteByte(Steam.scratch, 0, (byte)0);
+        SteamSelfStrPtrFn getAch = (SteamSelfStrPtrFn)Steam.fnGetAchievement;
+        if (!getAch(Steam.ifaceUserStats, apiName, Steam.scratch)) { return false; }
+        return Marshal.ReadByte(Steam.scratch, 0) != 0;
+    }
+
+    public static bool IsUnlocked(string apiName) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        if (Steam.EnsureLocal().IsUnlocked(apiName)) { return true; }
+        if (Steam.IsUnlockedNativeOnly(apiName)) {
+            Steam.EnsureLocal().Unlock(apiName);
+            return true;
+        }
+        return false;
+    }
+
+    public static bool IndicateProgress(string apiName, int current, int max) {
+        if (apiName == null || apiName.Length == 0 || max <= 0) { return false; }
+        if (!Steam.nativeActive || !Steam.statsReceived || Steam.ifaceUserStats == 0 || Steam.fnIndicateProgress == 0) {
+            return Steam.ready;
+        }
+        SteamSelfStrUUFn f = (SteamSelfStrUUFn)Steam.fnIndicateProgress;
+        return f(Steam.ifaceUserStats, apiName, (uint)current, (uint)max);
+    }
+
+    public static List<string> AchievementNames() {
+        if (Steam.nativeActive && Steam.statsReceived && Steam.ifaceUserStats != 0 &&
+            Steam.fnGetNumAchievements != 0 && Steam.fnGetAchievementName != 0) {
+            List<string> r = new List<string>();
+            SteamSelfUIntFn num = (SteamSelfUIntFn)Steam.fnGetNumAchievements;
+            SteamSelfIdxPtrFn nm = (SteamSelfIdxPtrFn)Steam.fnGetAchievementName;
+            uint n = num(Steam.ifaceUserStats);
+            for (uint i = 0u; i < n; i = i + 1u) {
+                nint s = nm(Steam.ifaceUserStats, i);
+                if (s != 0) { r.Add(Steam.ReadUtf8Z(s, 256)); }
+            }
+            return r;
+        }
+        return Steam.EnsureLocal().UnlockedNames();
+    }
+
+    public static bool DebugClearAchievement(string apiName) {
+        if (!Steam.DebugApi || apiName == null || apiName.Length == 0) { return false; }
+        Steam.EnsureLocal().ClearAchievement(apiName);
+        Steam.EnsureLocal().Flush();
+        if (!Steam.nativeActive || !Steam.statsReceived || Steam.ifaceUserStats == 0 || Steam.fnClearAchievement == 0) {
+            return true;
+        }
+        SteamSelfStrFn f = (SteamSelfStrFn)Steam.fnClearAchievement;
+        bool ok = f(Steam.ifaceUserStats, apiName);
+        if (ok) { Steam.storeRequested = true; }
+        return ok;
+    }
+
+    public static bool DebugResetAll(bool achievementsToo) {
+        if (!Steam.DebugApi) { return false; }
+        Steam.EnsureLocal().ResetAll(achievementsToo);
+        Steam.EnsureLocal().Flush();
+        if (!Steam.nativeActive || Steam.ifaceUserStats == 0 || Steam.fnResetAllStats == 0) {
+            return true;
+        }
+        SteamSelfFlagFn f = (SteamSelfFlagFn)Steam.fnResetAllStats;
+        bool ok = f(Steam.ifaceUserStats, achievementsToo);
+        if (ok) { Steam.storeRequested = true; }
+        return ok;
+    }
+
+    // ---- 统计（纯 Zan 自治真源 + Steam IPC 排队与批量提交） ----
+
+    public static bool SetStat(string apiName, int value) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        Steam.EnsureLocal().SetStatInt(apiName, value);
+        if (!Steam.nativeActive || Steam.ifaceUserStats == 0 || Steam.fnSetStatInt == 0) {
+            return true;
+        }
+        if (!Steam.statsReceived) {
+            Steam.QueueStat(apiName, 0, value, 0.0f);
+            return true;
+        }
+        SteamSelfStrIntFn f = (SteamSelfStrIntFn)Steam.fnSetStatInt;
+        bool ok = f(Steam.ifaceUserStats, apiName, value);
+        if (ok) { Steam.statsDirty = true; }
+        return ok;
+    }
+
+    public static int AddStat(string apiName, int delta = 1) {
+        int next = Steam.GetStatInt(apiName, 0) + delta;
+        Steam.SetStat(apiName, next);
+        return next;
+    }
+
+    public static bool SetStat(string apiName, float value) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        Steam.EnsureLocal().SetStatFloat(apiName, value);
+        if (!Steam.nativeActive || Steam.ifaceUserStats == 0 || Steam.fnSetStatFloat == 0) {
+            return true;
+        }
+        if (!Steam.statsReceived) {
+            Steam.QueueStat(apiName, 1, 0, value);
+            return true;
+        }
+        SteamSelfStrFloatFn f = (SteamSelfStrFloatFn)Steam.fnSetStatFloat;
+        bool ok = f(Steam.ifaceUserStats, apiName, value);
+        if (ok) { Steam.statsDirty = true; }
+        return ok;
+    }
+
+    public static int GetStatInt(string apiName, int fallback = 0) {
+        if (Steam.nativeActive && Steam.statsReceived && Steam.ifaceUserStats != 0 && Steam.fnGetStatInt != 0) {
+            SteamSelfStrPtrFn f = (SteamSelfStrPtrFn)Steam.fnGetStatInt;
+            if (f(Steam.ifaceUserStats, apiName, Steam.scratch)) {
+                return Marshal.ReadInt32(Steam.scratch, 0);
+            }
+        }
+        return Steam.EnsureLocal().GetStatInt(apiName, fallback);
+    }
+
+    public static float GetStatFloat(string apiName, float fallback = 0.0f) {
+        if (Steam.nativeActive && Steam.statsReceived && Steam.ifaceUserStats != 0 && Steam.fnGetStatFloat != 0) {
+            SteamSelfStrPtrFn f = (SteamSelfStrPtrFn)Steam.fnGetStatFloat;
+            if (f(Steam.ifaceUserStats, apiName, Steam.scratch)) {
+                return NativeMemory.AsF32(Marshal.ReadInt32(Steam.scratch, 0));
+            }
+        }
+        return Steam.EnsureLocal().GetStatFloat(apiName, fallback);
+    }
+
+    public static void StoreStats() {
+        Steam.EnsureLocal().Flush();
+        if (Steam.nativeActive) {
+            Steam.storeRequested = true;
+        }
+    }
+
+    private static void QueueStat(string name, int kind, int iv, float fv) {
+        for (int i = 0; i < Steam.pendingStatName.Count; i = i + 1) {
+            if (Steam.pendingStatName[i] == name) {
+                Steam.pendingStatKind[i] = kind;
+                Steam.pendingStatInt[i] = iv;
+                Steam.pendingStatFloat[i] = fv;
+                return;
+            }
+        }
+        Steam.pendingStatName.Add(name);
+        Steam.pendingStatKind.Add(kind);
+        Steam.pendingStatInt.Add(iv);
+        Steam.pendingStatFloat.Add(fv);
+    }
+
+    private static void FlushPendingToNative() {
+        if (Steam.pendingAch.Count == 0 && Steam.pendingStatName.Count == 0) { return; }
+        List<string> ach = new List<string>(Steam.pendingAch.Count);
+        for (int i = 0; i < Steam.pendingAch.Count; i = i + 1) { ach.Add(Steam.pendingAch[i]); }
+        Steam.pendingAch.Clear();
+        for (int i = 0; i < ach.Count; i = i + 1) {
+            SteamSelfStrFn setAch = (SteamSelfStrFn)Steam.fnSetAchievement;
+            if (Steam.fnSetAchievement != 0 && setAch(Steam.ifaceUserStats, ach[i])) {
+                Steam.storeRequested = true;
+            }
+        }
+        for (int i = 0; i < Steam.pendingStatName.Count; i = i + 1) {
+            if (Steam.pendingStatKind[i] == 0 && Steam.fnSetStatInt != 0) {
+                SteamSelfStrIntFn fi = (SteamSelfStrIntFn)Steam.fnSetStatInt;
+                if (fi(Steam.ifaceUserStats, Steam.pendingStatName[i], Steam.pendingStatInt[i])) {
+                    Steam.storeRequested = true;
+                }
+            } else if (Steam.pendingStatKind[i] == 1 && Steam.fnSetStatFloat != 0) {
+                SteamSelfStrFloatFn ff = (SteamSelfStrFloatFn)Steam.fnSetStatFloat;
+                if (ff(Steam.ifaceUserStats, Steam.pendingStatName[i], Steam.pendingStatFloat[i])) {
+                    Steam.storeRequested = true;
+                }
+            }
+        }
+        Steam.pendingStatName.Clear();
+        Steam.pendingStatKind.Clear();
+        Steam.pendingStatInt.Clear();
+        Steam.pendingStatFloat.Clear();
+    }
+
+    private static void DoNativeStore() {
+        if (Steam.ifaceUserStats == 0 || Steam.fnStoreStats == 0) { return; }
+        SteamSelfBoolFn st = (SteamSelfBoolFn)Steam.fnStoreStats;
+        st(Steam.ifaceUserStats);
+        Steam.storeRequested = false;
+        Steam.statsDirty = false;
+    }
+
+    // ---- 云存档（纯 Zan 本地原子落盘 + Steam RemoteStorage 双写互备） ----
+
+    public static bool IsCloudEnabled() {
+        if (!Steam.nativeActive || Steam.ifaceRemote == 0 || Steam.fnCloudAccount == 0 || Steam.fnCloudApp == 0) {
+            return Steam.EnsureLocal().RootDir.Length > 0;
+        }
+        SteamSelfBoolFn acc = (SteamSelfBoolFn)Steam.fnCloudAccount;
+        SteamSelfBoolFn app = (SteamSelfBoolFn)Steam.fnCloudApp;
+        return acc(Steam.ifaceRemote) && app(Steam.ifaceRemote);
+    }
+
+    public static bool CloudWrite(string fileName, byte[] data) {
+        if (fileName == null || fileName.Length == 0 || data == null) { return false; }
+        bool localOk = Steam.EnsureLocal().CloudWrite(fileName, data);
+        if (!Steam.nativeActive || Steam.ifaceRemote == 0 || Steam.fnFileWrite == 0) {
+            return localOk;
+        }
+        int n = data.Length;
+        nint buf = NativeMemory.Alloc(n > 0 ? n : 1);
+        if (buf == 0) { return localOk; }
+        try {
+            if (n > 0) { Marshal.Copy(data, 0, buf, n); }
+            SteamCloudWriteFn fn = (SteamCloudWriteFn)Steam.fnFileWrite;
+            return fn(Steam.ifaceRemote, fileName, buf, n) || localOk;
+        } finally {
+            NativeMemory.Free(buf);
+        }
+    }
+
+    public static byte[]? CloudRead(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return null; }
+        if (Steam.nativeActive && Steam.ifaceRemote != 0 && Steam.fnFileRead != 0 &&
+            Steam.fnFileSize != 0 && Steam.fnFileExists != 0) {
+            SteamSelfStrFn ex = (SteamSelfStrFn)Steam.fnFileExists;
+            if (ex(Steam.ifaceRemote, fileName)) {
+                SteamCloudSizeFn sz = (SteamCloudSizeFn)Steam.fnFileSize;
+                int n = sz(Steam.ifaceRemote, fileName);
+                if (n == 0) { return new byte[0]; }
+                if (n > 0) {
+                    nint buf = NativeMemory.Alloc(n);
+                    if (buf != 0) {
+                        try {
+                            SteamCloudReadFn rd = (SteamCloudReadFn)Steam.fnFileRead;
+                            if (rd(Steam.ifaceRemote, fileName, buf, n) == n) {
+                                byte[] res = new byte[n];
+                                Marshal.Copy(buf, res, 0, n);
+                                return res;
+                            }
+                        } finally {
+                            NativeMemory.Free(buf);
+                        }
+                    }
+                }
+            }
+        }
+        return Steam.EnsureLocal().CloudRead(fileName);
+    }
+
+    public static bool CloudExists(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return false; }
+        if (Steam.nativeActive && Steam.ifaceRemote != 0 && Steam.fnFileExists != 0) {
+            SteamSelfStrFn ex = (SteamSelfStrFn)Steam.fnFileExists;
+            if (ex(Steam.ifaceRemote, fileName)) { return true; }
+        }
+        return Steam.EnsureLocal().CloudExists(fileName);
+    }
+
+    public static bool CloudDelete(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return false; }
+        bool localDel = Steam.EnsureLocal().CloudDelete(fileName);
+        if (Steam.nativeActive && Steam.ifaceRemote != 0 && Steam.fnFileDelete != 0) {
+            SteamSelfStrFn del = (SteamSelfStrFn)Steam.fnFileDelete;
+            return del(Steam.ifaceRemote, fileName) || localDel;
+        }
+        return localDel;
+    }
+
+    public static bool CloudWriteText(string fileName, string text) {
+        return Steam.CloudWrite(fileName, System.Text.Encoding.UTF8.GetBytes(text != null ? text : ""));
+    }
+
+    public static string CloudReadText(string fileName, string fallback = "") {
+        byte[]? raw = Steam.CloudRead(fileName);
+        return raw != null ? System.Text.Encoding.UTF8.GetString(raw) : fallback;
+    }
+
+    public static bool CloudWriteJson<T>(string fileName, T value) {
+        return Steam.CloudWriteText(fileName, Zan.Json.Json.Serialize<T>(value));
+    }
+
+    public static T CloudReadJson<T>(string fileName) {
+        byte[]? raw = Steam.CloudRead(fileName);
+        if (raw == null || raw.Length == 0) { return default; }
+        return Zan.Json.Json.Deserialize<T>(System.Text.Encoding.UTF8.GetString(raw));
+    }
+
+    // ---- 语言、Steam Deck 与 Overlay ----
+
+    public static string Language {
+        get {
+            if (!Steam.nativeActive || Steam.ifaceApps == 0 || Steam.fnGetGameLanguage == 0) { return ""; }
+            SteamSelfPtrFn f = (SteamSelfPtrFn)Steam.fnGetGameLanguage;
+            return Steam.ReadUtf8Z(f(Steam.ifaceApps), 64);
+        }
+    }
+
+    public static string Locale(string fallback = "en") {
+        string l = SteamLanguage.ToLocale(Steam.Language);
+        return l.Length > 0 ? l : fallback;
+    }
+
+    public static bool IsSteamDeck {
+        get {
+            if (!Steam.nativeActive || Steam.ifaceUtils == 0 || Steam.fnIsOnDeck == 0) { return false; }
+            SteamSelfBoolFn f = (SteamSelfBoolFn)Steam.fnIsOnDeck;
+            return f(Steam.ifaceUtils);
+        }
+    }
+
+    public static bool OverlayEnabled {
+        get {
+            if (!Steam.nativeActive || Steam.ifaceUtils == 0 || Steam.fnIsOverlayEnabled == 0) { return false; }
+            SteamSelfBoolFn f = (SteamSelfBoolFn)Steam.fnIsOverlayEnabled;
+            return f(Steam.ifaceUtils);
+        }
+    }
+
+    public static uint AppId {
+        get {
+            if (Steam.nativeActive && Steam.ifaceUtils != 0 && Steam.fnGetAppId != 0) {
+                SteamSelfUIntFn f = (SteamSelfUIntFn)Steam.fnGetAppId;
+                return f(Steam.ifaceUtils);
+            }
+            return Steam.appId;
+        }
+    }
+
+    public static void SetNotificationPosition(int pos) {
+        if (!Steam.nativeActive || Steam.ifaceUtils == 0 || Steam.fnSetNotifPos == 0) { return; }
+        SteamSelfSetIntFn f = (SteamSelfSetIntFn)Steam.fnSetNotifPos;
+        f(Steam.ifaceUtils, pos);
+    }
+}

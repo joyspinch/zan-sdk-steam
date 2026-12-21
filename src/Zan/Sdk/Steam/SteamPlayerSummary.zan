@@ -35,6 +35,24 @@ public class SteamPlayerSummary {
         this.LocCountryCode = "";
     }
 
+    public static SteamPlayerSummary FromDoc(JsonDoc doc, int slot) {
+        SteamPlayerSummary p = new SteamPlayerSummary();
+        if (doc == null || slot < 0 || doc.KindAt(slot) != 5) { return p; }
+        p.SteamId = doc.Get(slot, "steamid", "");
+        p.PersonaName = doc.Get(slot, "personaname", "");
+        p.ProfileUrl = doc.Get(slot, "profileurl", "");
+        p.Avatar = doc.Get(slot, "avatar", "");
+        p.AvatarFull = doc.Get(slot, "avatarfull", "");
+        p.PersonaState = doc.Get(slot, "personastate", 0);
+        p.CommunityVisibilityState = doc.Get(slot, "communityvisibilitystate", 0);
+        p.LastLogOff = doc.Get(slot, "lastlogoff", 0L);
+        p.TimeCreated = doc.Get(slot, "timecreated", 0L);
+        p.GameExtraInfo = doc.Get(slot, "gameextrainfo", "");
+        p.GameId = doc.Get(slot, "gameid", 0L);
+        p.LocCountryCode = doc.Get(slot, "loccountrycode", "");
+        return p;
+    }
+
     public static SteamPlayerSummary From(JsonValue v) {
         SteamPlayerSummary p = new SteamPlayerSummary();
         if (v == null) { return p; }

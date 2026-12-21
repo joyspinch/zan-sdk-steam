@@ -1,33 +1,99 @@
 using System;
+using System.IO;
+using Zan.Json;
 using Zan.Sdk.Steam;
+
+public class SaveSlot {
+    public int chapter;
+    public string hero;
+    public int gold;
+}
 
 class Program {
     static void Check(bool ok, string msg) {
         if (!ok) { throw new Exception("FAIL: " + msg); }
     }
 
+    static void CleanDir(string dir) {
+        string stateFile = dir + "/steam_local_480.json";
+        string cloudFile = dir + "/cloud_480/saves/slot1.json";
+        string cloudDir1 = dir + "/cloud_480/saves";
+        string cloudDir0 = dir + "/cloud_480";
+        if (File.Exists(stateFile)) { File.Delete(stateFile); }
+        if (File.Exists(cloudFile)) { File.Delete(cloudFile); }
+        if (Directory.Exists(cloudDir1)) { Directory.Delete(cloudDir1); }
+        if (Directory.Exists(cloudDir0)) { Directory.Delete(cloudDir0); }
+        if (Directory.Exists(dir)) { Directory.Delete(dir); }
+    }
+
     static void Main() {
+        // 1. 29 语种区域码纯 Zan 映射
         Program.Check(SteamLanguage.ToLocale("schinese") == "zh-CN", "schinese locale");
         Program.Check(SteamLanguage.ToLocale("tchinese") == "zh-TW", "tchinese locale");
         Program.Check(SteamLanguage.ToLocale("japanese") == "ja", "japanese locale");
         Program.Check(SteamLanguage.ToLocale("latam") == "es-419", "latam locale");
         Program.Check(SteamLanguage.ToLocale("unknown") == "", "unknown locale");
 
-        // Graceful no-op degradation when steam_api dylib is absent
-        using (SteamNative st = new SteamNative()) {
-            Program.Check(!st.Initialize("__nonexistent_steam_api__"), "graceful missing dylib");
-            Program.Check(!st.UnlockAchievement("ACH_FIRST_WIN"), "safe UnlockAchievement");
-            bool ach = true;
-            Program.Check(!st.GetAchievement("ACH_FIRST_WIN", out ach) && !ach, "safe GetAchievement");
-            int kills = 99;
-            Program.Check(!st.GetStatInt("kills", out kills) && kills == 0, "safe GetStatInt");
-            Program.Check(!st.SetStatInt("kills", 10), "safe SetStatInt");
-            Program.Check(!st.IsCloudEnabled(), "safe IsCloudEnabled");
-            Program.Check(!st.CloudWriteText("save.json", "{\"lv\":1}"), "safe CloudWriteText");
-            Program.Check(st.CloudReadText("save.json", "fallback") == "fallback", "safe CloudReadText");
-            Program.Check(!st.IsSteamRunningOnSteamDeck(), "safe IsSteamRunningOnSteamDeck");
-            Program.Check(st.GetCurrentLocale("zh-CN") == "zh-CN", "safe GetCurrentLocale");
-        }
+        // 2. 零 DOM SteamResponse / 实体槽位解析验证
+        SteamResponse resp = SteamResponse.Parse(200,
+            "{\"response\":{\"player_count\":888,\"steam64\":\"76561198012345678\",\"bad64\":\"12abc\",\"ok\":true}}");
+        Program.Check(resp.Get("response.player_count", 0) == 888, "doc-int");
+        Program.Check(resp.Get("response.steam64", 0L) == 76561198012345678L, "doc-long-str");
+        Program.Check(resp.Get("response.bad64", -7L) == -7L, "doc-long-reject-dirty");
+        Program.Check(resp.Get("response.ok", false), "doc-bool");
+
+        SteamTicketResult ticket = SteamTicketResult.ParseDoc(
+            JsonDoc.Parse("{\"response\":{\"params\":{\"result\":\"OK\",\"steamid\":\"76561198000000009\",\"ownersteamid\":\"76561198000000009\",\"vacbanned\":0,\"publisherbanned\":\"true\"}}}"),
+            "");
+        Program.Check(ticket.SteamId == "76561198000000009" && !ticket.VacBanned && ticket.PublisherBanned, "ticket-doc");
+
+        // 3. 100% 纯 Zan 零 DLL 自治引擎（无 steam_api 动态库时，成就/统计/AchievementMap/强类型云存档完整闭环并原子落盘）
+        string saveDir = "_scratch/steam_pure_zan_store";
+        Program.CleanDir(saveDir);
+
+        Steam.ResetForTests();
+        Steam.LibraryPath = "__nonexistent_steam_api__";
+        bool nativeAttached = Steam.Init(480u, saveDir);
+        Program.Check(!nativeAttached && Steam.IsReady && !Steam.IsNativeConnected && Steam.Mode == "local-zan", "pure-zan-mode");
+
+        Program.Check(Steam.Unlock("ACH_FIRST_WIN") && Steam.IsUnlocked("ACH_FIRST_WIN"), "pure-zan-unlock");
+        Program.Check(Steam.SetStat("kills", 10) && Steam.AddStat("kills", 5) == 15, "pure-zan-int-stat");
+        Program.Check(Steam.SetStat("accuracy", 0.875f), "pure-zan-float-stat");
+        Program.Check(Steam.Locale("zh-CN") == "zh-CN", "pure-zan-locale-fallback");
+
+        AchievementMap map = AchievementMap.Sequential("ACH_STAGE_", 5);
+        bool[] localCleared = new bool[] { true, false, true, false, true };
+        Program.Check(map.SyncFrom(localCleared) == 3, "ach-map-sync");
+        Program.Check(map.IsUnlocked(0) && !map.IsUnlocked(1) && map.IsUnlocked(2) && map.IsUnlocked(4), "ach-map-state");
+
+        AchievementMap parsed = AchievementMap.Parse("# comment\nboss_1 = ACH_BOSS_1\nbad_line\n");
+        Program.Check(parsed.Count == 1 && parsed.Errors.Count == 1 && parsed.Unlock("boss_1"), "ach-map-parse");
+
+        SaveSlot slot = new SaveSlot { chapter = 4, hero = "ZanKnight", gold = 2500 };
+        Program.Check(Steam.CloudWriteJson<SaveSlot>("saves/slot1.json", slot), "pure-zan-cloud-write-json");
+        Program.Check(Steam.CloudExists("saves/slot1.json"), "pure-zan-cloud-exists");
+
+        // 模拟进程退出与冷启动重开：验证 JsonWriter 原子落盘 + JsonDoc 零 DOM 恢复 100% 无损
+        Steam.Shutdown();
+        Steam.ResetForTests();
+        Steam.LibraryPath = "__nonexistent_steam_api__";
+        Steam.Init(480u, saveDir);
+
+        Program.Check(Steam.IsUnlocked("ACH_FIRST_WIN") && Steam.IsUnlocked("ACH_STAGE_2") && Steam.IsUnlocked("ACH_BOSS_1"), "reload-ach");
+        Program.Check(Steam.GetStatInt("kills", 0) == 15, "reload-int-stat");
+        float acc = Steam.GetStatFloat("accuracy", 0.0f);
+        Program.Check(acc > 0.874f && acc < 0.876f, "reload-float-stat");
+
+        SaveSlot loaded = Steam.CloudReadJson<SaveSlot>("saves/slot1.json");
+        Program.Check(loaded != null && loaded.chapter == 4 && loaded.hero == "ZanKnight" && loaded.gold == 2500, "reload-cloud-json");
+        Program.Check(Steam.CloudDelete("saves/slot1.json") && !Steam.CloudExists("saves/slot1.json"), "cloud-delete");
+
+        Steam.DebugApi = true;
+        Program.Check(Steam.DebugClearAchievement("ACH_FIRST_WIN") && !Steam.IsUnlocked("ACH_FIRST_WIN"), "debug-clear");
+        Steam.Shutdown();
+        Steam.ResetForTests();
+        Program.CleanDir(saveDir);
+
         Console.WriteLine("steam_native_sunk PASS");
     }
 }

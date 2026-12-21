@@ -3,16 +3,34 @@ using Zan.Json;
 
 namespace Zan.Sdk.Steam;
 
-// Steam Web API 响应；HTTP 非 2xx 或 JSON 非法时直接抛 SteamException。
+// Steam Web API 响应（零 DOM JsonDoc 扁平解析主路径，按需惰性物化 JsonValue 兼容旧调用方）。
 public class SteamResponse {
     public string Data;
     public int StatusCode;
-    public JsonValue Value;
+    public JsonDoc Doc;
+    private JsonValue lazyValue;
+
+    public JsonValue Value {
+        get {
+            if (this.lazyValue == null) {
+                this.lazyValue = JsonValue.Parse(this.Data);
+            }
+            return this.lazyValue;
+        }
+    }
+
+    public SteamResponse(string data, int statusCode, JsonDoc doc) {
+        this.Data = data != null ? data : "";
+        this.StatusCode = statusCode;
+        this.Doc = doc;
+        this.lazyValue = null;
+    }
 
     public SteamResponse(string data, int statusCode, JsonValue v) {
-        this.Data = data;
+        this.Data = data != null ? data : "";
         this.StatusCode = statusCode;
-        this.Value = v;
+        this.Doc = data != null && data.Length > 0 ? JsonDoc.Parse(data) : null;
+        this.lazyValue = v;
     }
 
     public static SteamResponse Parse(int statusCode, string body) {
@@ -21,34 +39,57 @@ public class SteamResponse {
             throw new SteamException("http." + Convert.ToString(statusCode),
                 "Steam Web API 返回 HTTP " + Convert.ToString(statusCode), rawBody);
         }
-        JsonValue root = null;
+        JsonDoc doc = null;
         try {
-            root = JsonValue.Parse(rawBody);
+            doc = JsonDoc.Parse(rawBody);
         } catch (Exception e) {
-            throw new SteamException("client.badResponse", e != null && e.Message != null ? e.Message : "invalid json", rawBody);
+            throw new SteamException("client.badResponse",
+                e != null && e.Message != null ? e.Message : "invalid json", rawBody);
         }
-        if (root == null || !root.IsObject()) {
+        if (doc == null || doc.root < 0 || doc.KindAt(doc.root) != 5) {
             throw new SteamException("client.badResponse",
                 "响应不是合法的 JSON 对象", rawBody);
         }
-        return new SteamResponse(root.ToJson(), statusCode, root);
+        return new SteamResponse(rawBody, statusCode, doc);
     }
 
-    public string Str(string path, string dflt) {
-        if (this.Value == null) { return dflt; }
-        return this.Value.PathStr(path, dflt);
+    public string Str(string path, string dflt = "") {
+        if (this.Doc != null) { return this.Doc.Get(path, dflt); }
+        if (this.lazyValue != null) { return this.lazyValue.PathStr(path, dflt); }
+        return dflt;
     }
 
-    public int Int(string path, int dflt) {
-        if (this.Value == null) { return dflt; }
-        return this.Value.PathInt(path, dflt);
+    public int Int(string path, int dflt = 0) {
+        if (this.Doc != null) {
+            int slot = this.Doc.Path(path);
+            if (slot < 0) { return dflt; }
+            int k = this.Doc.KindAt(slot);
+            if (k == 3) {
+                int parsed = 0;
+                return int.TryParse(this.Doc.StrAt(slot, ""), out parsed) ? parsed : dflt;
+            }
+            return this.Doc.IntAt(slot, dflt);
+        }
+        if (this.lazyValue != null) { return this.lazyValue.PathInt(path, dflt); }
+        return dflt;
     }
 
-    public long Long(string path, long dflt) {
-        if (this.Value == null) { return dflt; }
-        JsonValue v = this.Value.PathGet(path);
+    public long Long(string path, long dflt = 0L) {
+        if (this.Doc != null) {
+            int slot = this.Doc.Path(path);
+            if (slot < 0) { return dflt; }
+            int k = this.Doc.KindAt(slot);
+            // Steam 64 位整数常以字符串返回，同时兼容数字形态；非法串严格回退 dflt。
+            if (k == 3) {
+                long parsed = 0L;
+                return long.TryParse(this.Doc.StrAt(slot, ""), out parsed) ? parsed : dflt;
+            }
+            if (k == 2) { return this.Doc.LongAt(slot, dflt); }
+            return dflt;
+        }
+        if (this.lazyValue == null) { return dflt; }
+        JsonValue v = this.lazyValue.PathGet(path);
         if (v == null) { return dflt; }
-        // Steam 64 位整数常以字符串返回，同时兼容数字形态；非法串回落 dflt。
         if (v.IsString()) {
             long parsed = 0L;
             if (!long.TryParse(v.AsString(""), out parsed)) { return dflt; }
@@ -57,10 +98,21 @@ public class SteamResponse {
         return v.AsLong(dflt);
     }
 
-    public bool Bool(string path, bool dflt) {
-        if (this.Value == null) { return dflt; }
-        JsonValue v = this.Value.PathGet(path);
+    public bool Bool(string path, bool dflt = false) {
+        if (this.Doc != null) {
+            int slot = this.Doc.Path(path);
+            if (slot < 0) { return dflt; }
+            return this.Doc.BoolAt(slot, dflt);
+        }
+        if (this.lazyValue == null) { return dflt; }
+        JsonValue v = this.lazyValue.PathGet(path);
         if (v == null) { return dflt; }
         return v.AsBool(dflt);
     }
+
+    // 默认值类型推导重载
+    public string Get(string path, string dflt) { return this.Str(path, dflt); }
+    public int Get(string path, int dflt) { return this.Int(path, dflt); }
+    public long Get(string path, long dflt) { return this.Long(path, dflt); }
+    public bool Get(string path, bool dflt) { return this.Bool(path, dflt); }
 }

@@ -22,6 +22,19 @@ public class SteamAchievement {
         this.IconGray = iconGray;
     }
 
+    public static SteamAchievement FromDoc(JsonDoc doc, int slot) {
+        if (doc == null || slot < 0 || doc.KindAt(slot) != 5) {
+            return new SteamAchievement("", "", "", false, "", "");
+        }
+        return new SteamAchievement(
+            doc.Get(slot, "name", ""),
+            doc.Get(slot, "displayName", ""),
+            doc.Get(slot, "description", ""),
+            doc.Get(slot, "hidden", 0) != 0,
+            doc.Get(slot, "icon", ""),
+            doc.Get(slot, "icongray", ""));
+    }
+
     public static SteamAchievement From(JsonValue v) {
         if (v == null) { return new SteamAchievement("", "", "", false, "", ""); }
         return new SteamAchievement(

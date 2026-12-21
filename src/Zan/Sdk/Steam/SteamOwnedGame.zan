@@ -20,6 +20,18 @@ public class SteamOwnedGame {
         this.RTimeLastPlayed = rtimeLastPlayed;
     }
 
+    public static SteamOwnedGame FromDoc(JsonDoc doc, int slot) {
+        if (doc == null || slot < 0 || doc.KindAt(slot) != 5) {
+            return new SteamOwnedGame(0, "", 0, 0, 0L);
+        }
+        return new SteamOwnedGame(
+            doc.Get(slot, "appid", 0),
+            doc.Get(slot, "name", ""),
+            doc.Get(slot, "playtime_forever", 0),
+            doc.Get(slot, "playtime_2weeks", 0),
+            doc.Get(slot, "rtime_last_played", 0L));
+    }
+
     public static SteamOwnedGame From(JsonValue v) {
         if (v == null) { return new SteamOwnedGame(0, "", 0, 0, 0L); }
         return new SteamOwnedGame(

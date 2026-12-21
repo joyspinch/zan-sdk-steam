@@ -18,6 +18,53 @@ public class SteamTicketResult {
         this.PublisherBanned = publisherBanned;
     }
 
+    public static SteamTicketResult ParseDoc(JsonDoc doc, string rawJson) {
+        if (doc == null || doc.root < 0 || doc.KindAt(doc.root) != 5) {
+            throw new SteamException("client.badResponse",
+                "票据响应不是合法的 JSON 对象", rawJson != null ? rawJson : "");
+        }
+        int prm = doc.Path("response.params");
+        string steamId = prm >= 0 ? doc.Get(prm, "steamid", "") : "";
+        string ownerSteamId = prm >= 0 ? doc.Get(prm, "ownersteamid", "") : "";
+        int result = SteamTicketResult.ResultCodeDoc(doc, prm >= 0 ? doc.Get(prm, "result") : -1);
+        string raw = rawJson != null ? rawJson : doc.ToJson();
+        if (result != 1) {
+            throw new SteamException("auth." + Convert.ToString(result),
+                "票据校验未通过（EResult " + Convert.ToString(result) + "，1=OK）", raw);
+        }
+        if (steamId.Length == 0) {
+            throw new SteamException("auth.0",
+                "校验通过但响应缺少 steamid", raw);
+        }
+        return new SteamTicketResult(steamId, ownerSteamId,
+            SteamTicketResult.BannedDoc(doc, prm >= 0 ? doc.Get(prm, "vacbanned") : -1),
+            SteamTicketResult.BannedDoc(doc, prm >= 0 ? doc.Get(prm, "publisherbanned") : -1));
+    }
+
+    private static int ResultCodeDoc(JsonDoc doc, int slot) {
+        if (doc == null || slot < 0) { return 0; }
+        int k = doc.KindAt(slot);
+        if (k == 3) {
+            string s = doc.StrAt(slot, "");
+            if (s == "OK") { return 1; }
+            int parsed = 0;
+            return int.TryParse(s, out parsed) ? parsed : 0;
+        }
+        if (k == 2) { return doc.IntAt(slot, 0); }
+        return 0;
+    }
+
+    private static bool BannedDoc(JsonDoc doc, int slot) {
+        if (doc == null || slot < 0) { return false; }
+        int k = doc.KindAt(slot);
+        if (k == 2) { return doc.IntAt(slot, 0) != 0; }
+        if (k == 3) {
+            string s = doc.StrAt(slot, "").Trim();
+            return s == "1" || s == "true" || s == "True" || s == "TRUE";
+        }
+        return doc.BoolAt(slot, false);
+    }
+
     public static SteamTicketResult Parse(JsonValue root) {
         if (root == null || !root.IsObject()) {
             throw new SteamException("client.badResponse",
@@ -40,7 +87,6 @@ public class SteamTicketResult {
             SteamTicketResult.Banned(root, "response.params.publisherbanned"));
     }
 
-    // EResult 可能以数字或 "OK" 返回（严格全数字，拒绝 "1_invalid" 前缀伪造）。
     private static int ResultCode(JsonValue root) {
         JsonValue v = root.PathGet("response.params.result");
         if (v == null) { return 0; }

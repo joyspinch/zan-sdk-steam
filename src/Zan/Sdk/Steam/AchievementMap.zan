@@ -1,0 +1,131 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Sdk.Steam;
+
+// 100% 纯 Zan 游戏内成就 ID → Steam API 名映射与幂等同步表（下沉并升维自 game/common/steam）：
+// 同时支持纯 Zan 本地自治模式与 Steam 客户端在线同步。
+public class AchievementMap {
+    private Dictionary<string, string> map;
+    private List<string> order;
+    public List<string> Errors;
+
+    public AchievementMap() {
+        this.map = new Dictionary<string, string>();
+        this.order = new List<string>();
+        this.Errors = new List<string>();
+    }
+
+    // 0..count-1 → prefix + i（如 AchievementMap.Sequential("ACH_", 35)）。
+    public static AchievementMap Sequential(string prefix, int count) {
+        AchievementMap m = new AchievementMap();
+        string p = prefix != null ? prefix : "ACH_";
+        for (int i = 0; i < count; i = i + 1) {
+            string s = Convert.ToString(i);
+            m.Add(s, p + s);
+        }
+        return m;
+    }
+
+    // 解析 "gameId=STEAM_API_NAME" 行文本（# 开头为注释）。
+    public static AchievementMap Parse(string text) {
+        AchievementMap m = new AchievementMap();
+        if (text == null || text.Length == 0) { return m; }
+        List<string> lines = text.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || line.StartsWith("#")) { continue; }
+            int eq = line.IndexOf("=");
+            if (eq <= 0 || eq == line.Length - 1) {
+                m.Errors.Add("line " + Convert.ToString(i + 1) + ": " + line);
+                continue;
+            }
+            m.Add(line.Substring(0, eq).Trim(), line.Substring(eq + 1).Trim());
+        }
+        return m;
+    }
+
+    public void Add(string gameId, string steamApiName) {
+        if (gameId == null || gameId.Length == 0 || steamApiName == null || steamApiName.Length == 0) {
+            return;
+        }
+        if (!this.map.ContainsKey(gameId)) {
+            this.order.Add(gameId);
+        }
+        this.map[gameId] = steamApiName;
+    }
+
+    public int Count { get { return this.order.Count; } }
+
+    public string SteamName(string gameId) {
+        if (gameId == null) { return ""; }
+        string v = "";
+        return this.map.TryGetValue(gameId, out v) ? v : "";
+    }
+
+    public string SteamName(int gameId) {
+        return this.SteamName(Convert.ToString(gameId));
+    }
+
+    public bool Unlock(string gameId) {
+        string n = this.SteamName(gameId);
+        return n.Length > 0 && Steam.Unlock(n);
+    }
+
+    public bool Unlock(int gameId) {
+        return this.Unlock(Convert.ToString(gameId));
+    }
+
+    public bool IsUnlocked(string gameId) {
+        string n = this.SteamName(gameId);
+        return n.Length > 0 && Steam.IsUnlocked(n);
+    }
+
+    public bool IsUnlocked(int gameId) {
+        return this.IsUnlocked(Convert.ToString(gameId));
+    }
+
+    // 将本地存档的布尔成就数组幂等同步至 Steam 运行时（返回成功同步数）。
+    public int SyncFrom(bool[] unlocked) {
+        if (unlocked == null) { return 0; }
+        int pushed = 0;
+        for (int i = 0; i < unlocked.Length; i = i + 1) {
+            if (unlocked[i] && this.Unlock(i)) {
+                pushed = pushed + 1;
+            }
+        }
+        return pushed;
+    }
+
+    // 核对映射表中哪些 API 名尚未在 Steamworks 后台定义。
+    public List<string> MissingOnSteam() {
+        List<string> defined = Steam.AchievementNames();
+        List<string> missing = new List<string>();
+        if (defined.Count == 0) { return missing; }
+        HashSet<string> set = new HashSet<string>();
+        for (int i = 0; i < defined.Count; i = i + 1) { set.Add(defined[i]); }
+        for (int i = 0; i < this.order.Count; i = i + 1) {
+            string api = "";
+            if (this.map.TryGetValue(this.order[i], out api) && api.Length > 0 && !set.Contains(api)) {
+                missing.Add(api);
+            }
+        }
+        return missing;
+    }
+
+    public string Dump() {
+        StringBuilder sb = new StringBuilder(this.order.Count * 20);
+        for (int i = 0; i < this.order.Count; i = i + 1) {
+            string k = this.order[i];
+            string v = "";
+            if (this.map.TryGetValue(k, out v)) {
+                sb.Append(k);
+                sb.Append("=");
+                sb.Append(v);
+                sb.Append("\n");
+            }
+        }
+        return sb.ToString();
+    }
+}

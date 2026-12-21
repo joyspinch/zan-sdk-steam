@@ -1,0 +1,378 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Json;
+
+namespace Zan.Sdk.Steam;
+
+// 100% 纯 Zan 实现的自治成就、统计与云存档状态引擎（零外部 DLL 依赖）：
+// - 无 Steam 客户端、无 steam_api64、离线开发期、非 Steam 渠道（DRM-Free / 独立发行）均可完整运行；
+// - 状态持久化全程采用 JsonWriter 单遍流式直写 + 临时文件原子替换 + JsonDoc 零 DOM 扁平恢复；
+// - 当 Steam 客户端在线接入时，作为本地真源自动将离线期解锁的成就与统计幂等同步至 Steam。
+public class SteamLocalStore {
+    private uint appId;
+    private string rootDir;
+    private bool dirty;
+    private Dictionary<string, bool> achievements;
+    private Dictionary<string, int> intStats;
+    private Dictionary<string, float> floatStats;
+    private Dictionary<string, byte[]> memCloud;
+
+    public SteamLocalStore(uint appId, string rootDir = "") {
+        this.appId = appId;
+        this.rootDir = rootDir != null ? rootDir : "";
+        this.dirty = false;
+        this.achievements = new Dictionary<string, bool>();
+        this.intStats = new Dictionary<string, int>();
+        this.floatStats = new Dictionary<string, float>();
+        this.memCloud = new Dictionary<string, byte[]>();
+        if (this.rootDir.Length > 0) {
+            this.LoadFromDisk();
+        }
+    }
+
+    public string RootDir { get { return this.rootDir; } }
+    public bool IsDirty { get { return this.dirty; } }
+
+    public void BindDirectory(string dir) {
+        this.rootDir = dir != null ? dir : "";
+        if (this.rootDir.Length > 0) {
+            this.LoadFromDisk();
+            if (this.dirty) { this.Flush(); }
+        }
+    }
+
+    private string StateFilePath() {
+        if (this.rootDir.Length == 0) { return ""; }
+        return this.rootDir + "/steam_local_" + this.appId.ToString() + ".json";
+    }
+
+    private static string SanitizeCloudKey(string fileName) {
+        if (fileName == null || fileName.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder(fileName.Length);
+        for (int i = 0; i < fileName.Length; i = i + 1) {
+            int c = fileName[i] & 255;
+            if (c == 92) { c = 47; }
+            if (c == 58 || c < 32) { continue; }
+            sb.Append((char)c);
+        }
+        string clean = sb.ToString();
+        while (clean.StartsWith("/")) { clean = clean.Substring(1); }
+        if (clean.Contains("..")) { return ""; }
+        return clean;
+    }
+
+    private string CloudDiskPath(string cleanKey) {
+        if (this.rootDir.Length == 0 || cleanKey.Length == 0) { return ""; }
+        return this.rootDir + "/cloud_" + this.appId.ToString() + "/" + cleanKey;
+    }
+
+    private static string ParentDirectoryOf(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        for (int i = path.Length - 1; i >= 0; i = i - 1) {
+            int c = path[i] & 255;
+            if (c == 47 || c == 92) {
+                return i > 0 ? path.Substring(0, i) : "";
+            }
+        }
+        return "";
+    }
+
+    public bool Unlock(string apiName) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        bool cur = false;
+        if (!this.achievements.TryGetValue(apiName, out cur) || !cur) {
+            this.achievements[apiName] = true;
+            this.dirty = true;
+        }
+        return true;
+    }
+
+    public bool IsUnlocked(string apiName) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        bool cur = false;
+        return this.achievements.TryGetValue(apiName, out cur) && cur;
+    }
+
+    public bool ClearAchievement(string apiName) {
+        if (apiName == null || apiName.Length == 0) { return false; }
+        if (this.achievements.Remove(apiName)) {
+            this.dirty = true;
+        }
+        return true;
+    }
+
+    public List<string> UnlockedNames() {
+        List<string> list = new List<string>(this.achievements.Count);
+        foreach (string k in this.achievements) {
+            bool on = false;
+            if (this.achievements.TryGetValue(k, out on) && on) {
+                list.Add(k);
+            }
+        }
+        return list;
+    }
+
+    public bool SetStatInt(string name, int value) {
+        if (name == null || name.Length == 0) { return false; }
+        int prev = 0;
+        if (!this.intStats.TryGetValue(name, out prev) || prev != value) {
+            this.intStats[name] = value;
+            this.dirty = true;
+        }
+        return true;
+    }
+
+    public int AddStatInt(string name, int delta) {
+        int next = this.GetStatInt(name, 0) + delta;
+        this.SetStatInt(name, next);
+        return next;
+    }
+
+    public bool TryGetStatInt(string name, out int value) {
+        value = 0;
+        if (name == null || name.Length == 0) { return false; }
+        return this.intStats.TryGetValue(name, out value);
+    }
+
+    public int GetStatInt(string name, int fallback = 0) {
+        int val = 0;
+        return this.TryGetStatInt(name, out val) ? val : fallback;
+    }
+
+    public bool SetStatFloat(string name, float value) {
+        if (name == null || name.Length == 0) { return false; }
+        float prev = 0.0f;
+        if (!this.floatStats.TryGetValue(name, out prev) || prev != value) {
+            this.floatStats[name] = value;
+            this.dirty = true;
+        }
+        return true;
+    }
+
+    public bool TryGetStatFloat(string name, out float value) {
+        value = 0.0f;
+        if (name == null || name.Length == 0) { return false; }
+        return this.floatStats.TryGetValue(name, out value);
+    }
+
+    public float GetStatFloat(string name, float fallback = 0.0f) {
+        float val = 0.0f;
+        return this.TryGetStatFloat(name, out val) ? val : fallback;
+    }
+
+    public void CopyIntStatsTo(List<string> outNames, List<int> outVals) {
+        foreach (string k in this.intStats) {
+            int v = 0;
+            if (this.intStats.TryGetValue(k, out v)) {
+                outNames.Add(k);
+                outVals.Add(v);
+            }
+        }
+    }
+
+    public void CopyFloatStatsTo(List<string> outNames, List<float> outVals) {
+        foreach (string k in this.floatStats) {
+            float v = 0.0f;
+            if (this.floatStats.TryGetValue(k, out v)) {
+                outNames.Add(k);
+                outVals.Add(v);
+            }
+        }
+    }
+
+    public void ResetAll(bool achievementsToo) {
+        this.intStats.Clear();
+        this.floatStats.Clear();
+        if (achievementsToo) {
+            this.achievements.Clear();
+        }
+        this.dirty = true;
+    }
+
+    // ---- 纯 Zan 虚拟云存档（内存 + 可选磁盘原子持久化） ----
+
+    public bool CloudWrite(string fileName, byte[] data) {
+        string key = SteamLocalStore.SanitizeCloudKey(fileName);
+        if (key.Length == 0 || data == null) { return false; }
+        byte[] copy = new byte[data.Length];
+        if (data.Length > 0) {
+            Buffer.BlockCopy(data, 0, copy, 0, data.Length);
+        }
+        this.memCloud[key] = copy;
+        string diskPath = this.CloudDiskPath(key);
+        if (diskPath.Length > 0) {
+            string parent = SteamLocalStore.ParentDirectoryOf(diskPath);
+            if (parent.Length > 0) { Directory.CreateDirectoryRecursive(parent); }
+            string tmp = diskPath + ".tmp";
+            File.WriteAllBytes(tmp, copy);
+            if (File.Exists(diskPath)) { File.Delete(diskPath); }
+            File.Move(tmp, diskPath);
+        }
+        return true;
+    }
+
+    public byte[]? CloudRead(string fileName) {
+        string key = SteamLocalStore.SanitizeCloudKey(fileName);
+        if (key.Length == 0) { return null; }
+        string diskPath = this.CloudDiskPath(key);
+        if (diskPath.Length > 0 && File.Exists(diskPath)) {
+            byte[] raw = File.ReadAllBytes(diskPath);
+            this.memCloud[key] = raw;
+            return raw;
+        }
+        byte[] cached = null;
+        if (this.memCloud.TryGetValue(key, out cached) && cached != null) {
+            byte[] outCopy = new byte[cached.Length];
+            if (cached.Length > 0) { Buffer.BlockCopy(cached, 0, outCopy, 0, cached.Length); }
+            return outCopy;
+        }
+        return null;
+    }
+
+    public bool CloudExists(string fileName) {
+        string key = SteamLocalStore.SanitizeCloudKey(fileName);
+        if (key.Length == 0) { return false; }
+        string diskPath = this.CloudDiskPath(key);
+        if (diskPath.Length > 0 && File.Exists(diskPath)) { return true; }
+        return this.memCloud.ContainsKey(key);
+    }
+
+    public bool CloudDelete(string fileName) {
+        string key = SteamLocalStore.SanitizeCloudKey(fileName);
+        if (key.Length == 0) { return false; }
+        bool removed = this.memCloud.Remove(key);
+        string diskPath = this.CloudDiskPath(key);
+        if (diskPath.Length > 0 && File.Exists(diskPath)) {
+            File.Delete(diskPath);
+            removed = true;
+        }
+        return removed;
+    }
+
+    public bool CloudWriteText(string fileName, string text) {
+        return this.CloudWrite(fileName, Encoding.UTF8.GetBytes(text != null ? text : ""));
+    }
+
+    public string CloudReadText(string fileName, string fallback = "") {
+        byte[]? raw = this.CloudRead(fileName);
+        return raw != null ? Encoding.UTF8.GetString(raw) : fallback;
+    }
+
+    public bool CloudWriteJson<T>(string fileName, T value) {
+        return this.CloudWriteText(fileName, Json.Serialize<T>(value));
+    }
+
+    public T CloudReadJson<T>(string fileName) {
+        byte[]? raw = this.CloudRead(fileName);
+        if (raw == null || raw.Length == 0) { return default; }
+        return Json.Deserialize<T>(Encoding.UTF8.GetString(raw));
+    }
+
+    // ---- 单遍流式序列化与零 DOM 恢复 ----
+
+    public string SerializeJson() {
+        JsonWriter w = new JsonWriter();
+        w.Obj();
+        w.Set("appId", (long)this.appId);
+        w.Arr("achievements");
+        foreach (string k in this.achievements) {
+            bool on = false;
+            if (this.achievements.TryGetValue(k, out on) && on) {
+                w.Val(k);
+            }
+        }
+        w.EndArr();
+
+        w.Obj("intStats");
+        foreach (string k in this.intStats) {
+            int iv = 0;
+            if (this.intStats.TryGetValue(k, out iv)) {
+                w.Set(k, iv);
+            }
+        }
+        w.EndObj();
+
+        w.Obj("floatStats");
+        foreach (string k in this.floatStats) {
+            float fv = 0.0f;
+            if (this.floatStats.TryGetValue(k, out fv)) {
+                w.Set(k, (double)fv);
+            }
+        }
+        w.EndObj();
+        w.EndObj();
+        return w.ToJson();
+    }
+
+    public void LoadJson(string jsonText) {
+        if (jsonText == null || jsonText.Length == 0) { return; }
+        JsonDoc doc = null;
+        try {
+            doc = JsonDoc.Parse(jsonText);
+        } catch (Exception) {
+            return;
+        }
+        if (doc == null || doc.root < 0 || doc.KindAt(doc.root) != 5) { return; }
+
+        int achArr = doc.Get(doc.root, "achievements");
+        if (achArr >= 0 && doc.KindAt(achArr) == 4) {
+            int n = doc.Count(achArr);
+            int cur = doc.FirstChild(achArr);
+            for (int i = 0; i < n && cur >= 0; i = i + 1) {
+                string name = doc.StrAt(cur, "");
+                if (name.Length > 0) { this.achievements[name] = true; }
+                cur = doc.NextSibling(cur);
+            }
+        }
+
+        int iObj = doc.Get(doc.root, "intStats");
+        if (iObj >= 0 && doc.KindAt(iObj) == 5) {
+            int p = doc.FirstProperty(iObj);
+            while (p >= 0) {
+                string k = doc.PropertyName(p);
+                int vSlot = doc.PropertyValue(p);
+                if (k.Length > 0 && vSlot >= 0) {
+                    this.intStats[k] = doc.IntAt(vSlot, 0);
+                }
+                p = doc.NextProperty(p);
+            }
+        }
+
+        int fObj = doc.Get(doc.root, "floatStats");
+        if (fObj >= 0 && doc.KindAt(fObj) == 5) {
+            int p = doc.FirstProperty(fObj);
+            while (p >= 0) {
+                string k = doc.PropertyName(p);
+                int vSlot = doc.PropertyValue(p);
+                if (k.Length > 0 && vSlot >= 0) {
+                    this.floatStats[k] = (float)doc.DoubleAt(vSlot, 0.0);
+                }
+                p = doc.NextProperty(p);
+            }
+        }
+    }
+
+    public bool Flush() {
+        string target = this.StateFilePath();
+        if (target.Length == 0) {
+            this.dirty = false;
+            return false;
+        }
+        if (!this.dirty && File.Exists(target)) { return true; }
+        Directory.CreateDirectoryRecursive(this.rootDir);
+        string tmp = target + ".tmp";
+        File.WriteAllText(tmp, this.SerializeJson());
+        if (File.Exists(target)) { File.Delete(target); }
+        File.Move(tmp, target);
+        this.dirty = false;
+        return true;
+    }
+
+    private void LoadFromDisk() {
+        string target = this.StateFilePath();
+        if (target.Length == 0 || !File.Exists(target)) { return; }
+        this.LoadJson(File.ReadAllText(target));
+    }
+}

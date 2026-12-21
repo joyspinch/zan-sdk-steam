@@ -8,5 +8,10 @@
     "arc": true,
     "out": "tests/conformance/sdk_steam.out",
     "src": "tests/conformance/sdk_steam.zan"
+  },
+  "steam_native_sunk": {
+    "arc": true,
+    "out": "tests/conformance/steam_native_sunk.out",
+    "src": "tests/conformance/steam_native_sunk.zan"
   }
 }
